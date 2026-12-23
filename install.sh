@@ -4,6 +4,18 @@
 # 检查系统
 export LANG=en_US.UTF-8
 
+resolveScriptPath() {
+    local sourcePath=${1:-}
+    [[ -n "${sourcePath}" ]] || return 1
+    if command -v readlink >/dev/null 2>&1; then
+        readlink -f "${sourcePath}" 2>/dev/null && return 0
+    fi
+    local dir
+    dir=$(cd -P -- "$(dirname -- "${sourcePath}")" 2>/dev/null && pwd) || return 1
+    printf '%s/%s\n' "${dir%/}" "$(basename -- "${sourcePath}")"
+}
+currentScriptPath=$(resolveScriptPath "${BASH_SOURCE[0]}" 2>/dev/null || true)
+
 echoContent() {
     case $1 in
     # 红色
@@ -282,6 +294,11 @@ initVar() {
     # nginx配置文件路径
     nginxConfigPath=/etc/nginx/conf.d/
     nginxStaticPath=/usr/share/nginx/html/
+
+    # 自定义脚本仓库与更新地址（可通过环境变量 V2RAY_AGENT_SCRIPT_URL 覆盖）
+    customScriptRepo="ericellis7/v2ray-agent"
+    customScriptBranch="master"
+    customScriptURL="${V2RAY_AGENT_SCRIPT_URL:-https://raw.githubusercontent.com/${customScriptRepo}/${customScriptBranch}/install.sh}"
 
     # 是否为预览版
     prereleaseStatus=false
@@ -1509,6 +1526,9 @@ reinstallCoreConfig() (
     trap - EXIT HUP INT TERM
     rm -rf "$backup" || return 1
     cleanUp "$cleanup" || return 1
+    if [[ "$core" == xray && -f "$root/xray/conf/01_stats_api.json" ]] && declare -F installTrafficStatsCron >/dev/null 2>&1; then
+        installTrafficStatsCron || true
+    fi
     if [[ ! -f "$root/$core/conf/06_hysteria2_inbounds.json" && ! -f "$root/$core/conf/config/06_hysteria2_inbounds.json" ]]; then
         deletePortHoppingRules hysteria2 '' '' "$oldHyPort" || return 1
     fi
@@ -2752,6 +2772,9 @@ installCronTLS() {
         echo "${historyCrontab}" >/etc/v2ray-agent/backup_crontab.cron
         echo "30 1 * * * /bin/bash /etc/v2ray-agent/install.sh RenewTLS >> /etc/v2ray-agent/crontab_tls.log 2>&1" >>/etc/v2ray-agent/backup_crontab.cron
         crontab /etc/v2ray-agent/backup_crontab.cron
+        if [[ -f "/etc/v2ray-agent/xray/conf/01_stats_api.json" ]] && declare -F installTrafficStatsCron >/dev/null 2>&1; then
+            installTrafficStatsCron || true
+        fi
         echoContent green "\n ---> 添加定时维护证书成功"
     fi
 }
@@ -2888,14 +2911,15 @@ renewalTLS() {
 
 # Download and validate the new binary before replacing the installed core.
 installCoreRelease() (
-    local core=$1 version=$2 coreDir archive binary tmpDir
+    local core=$1 version=$2 targetPath=${3:-} coreDir archive binary tmpDir
     local -a wgetArgs=(-q)
     [[ "${version}" =~ ^v[0-9][A-Za-z0-9._-]*$ ]] || {
         echoContent red " ---> 无法读取有效的核心版本，保留当前程序"
         return 1
     }
-    coreDir="/etc/v2ray-agent/${core}"
+    coreDir="${v2rayAgentRoot:-/etc/v2ray-agent}/${core}"
     mkdir -p "${coreDir}" || return 1
+    [[ -n "${targetPath}" ]] || targetPath="${coreDir}/${core}"
     tmpDir=$(mktemp -d "${coreDir}/.release.XXXXXX") || return 1
     trap 'rm -rf "${tmpDir}"' EXIT
     if [[ "${release}" != alpine && -n "${wgetShowProgressStatus}" ]]; then
@@ -2917,8 +2941,113 @@ installCoreRelease() (
     else
         return 1
     fi
-    mv -f "${binary}" "${coreDir}/${core}"
+    mv -f "${binary}" "${targetPath}"
 )
+
+# 升级前用新二进制预检当前线上配置，防止不兼容导致停服断网。
+precheckCoreBinary() {
+    local core=$1 binaryPath=$2 root=${v2rayAgentRoot:-/etc/v2ray-agent}
+    [[ -x "${binaryPath}" ]] || return 1
+    if [[ "${core}" == "xray" ]]; then
+        local confDir="${xrayConfigPath:-${root}/xray/conf/}"
+        if [[ -d "${confDir}" ]] && compgen -G "${confDir%/}/*.json" >/dev/null; then
+            "${binaryPath}" run -test -confdir "${confDir}" || return 1
+        fi
+    elif [[ "${core}" == "sing-box" ]]; then
+        local sbConfDir="${singBoxConfigPath:-${root}/sing-box/conf/config/}"
+        if [[ -d "${sbConfDir}" ]] && compgen -G "${sbConfDir%/}/*.json" >/dev/null; then
+            local checkDir
+            checkDir=$(mktemp -d "${TMPDIR:-/tmp}/v2ray-agent-sb-precheck.XXXXXX") || return 1
+            if ! "${binaryPath}" merge "${checkDir}/merged.json" -C "${sbConfDir}" -D "${sbConfDir%config/}" ||
+                ! "${binaryPath}" check -c "${checkDir}/merged.json" -D "${sbConfDir%config/}"; then
+                rm -rf "${checkDir}"
+                return 1
+            fi
+            rm -rf "${checkDir}"
+        fi
+    fi
+}
+
+# 事务化核心升级：下载 -> 预检配置 -> 备份旧二进制 -> 切换启动 -> 失败自动回滚恢复服务。
+upgradeCoreSafely() {
+    local core=$1 version=$2 root=${v2rayAgentRoot:-/etc/v2ray-agent}
+    local coreDir="${root}/${core}"
+    local liveBin="${coreDir}/${core}"
+    local stageDir stageBin oldBin hadOld=false
+    mkdir -p "${coreDir}" || return 1
+    stageDir=$(mktemp -d "${coreDir}/.upgrade.XXXXXX") || return 1
+    stageBin="${stageDir}/${core}"
+    oldBin="${stageDir}/${core}.old"
+
+    if ! installCoreRelease "${core}" "${version}" "${stageBin}"; then
+        rm -rf "${stageDir}"
+        echoContent red " ---> 下载或校验 ${core} ${version} 失败，保留当前版本"
+        return 1
+    fi
+    if ! precheckCoreBinary "${core}" "${stageBin}"; then
+        rm -rf "${stageDir}"
+        echoContent red " ---> 新版本 ${core} ${version} 与当前配置不兼容，已取消升级并保留原服务运行"
+        return 1
+    fi
+    if [[ -f "${liveBin}" ]]; then
+        hadOld=true
+        cp -p "${liveBin}" "${oldBin}" || {
+            rm -rf "${stageDir}"
+            return 1
+        }
+    fi
+
+    local stopFailed=false startFailed=false
+    if [[ "${core}" == "xray" ]]; then
+        handleXray stop transaction || stopFailed=true
+    elif [[ "${core}" == "sing-box" ]]; then
+        handleSingBox stop transaction || stopFailed=true
+    else
+        rm -rf "${stageDir}"
+        return 1
+    fi
+    if [[ "${stopFailed}" == true ]]; then
+        rm -rf "${stageDir}"
+        echoContent red " ---> 停止 ${core} 失败，已取消替换"
+        return 1
+    fi
+
+    if ! mv -f "${stageBin}" "${liveBin}"; then
+        startFailed=true
+    elif [[ "${core}" == "xray" ]]; then
+        handleXray start transaction || startFailed=true
+    elif [[ "${core}" == "sing-box" ]]; then
+        handleSingBox start transaction || startFailed=true
+    fi
+
+    if [[ "${startFailed}" == true ]]; then
+        echoContent yellow " ---> 新版本 ${core} ${version} 启动失败，正在自动回滚到原版本..."
+        if [[ "${hadOld}" == true ]] && cp -p "${oldBin}" "${liveBin}"; then
+            if [[ "${core}" == "xray" ]]; then
+                handleXray start transaction staged || handleXray start transaction || {
+                    rm -rf "${stageDir}"
+                    echoContent red " ---> 已还原旧版 ${core} 二进制，但自动拉起失败，请手动检查日志"
+                    return 1
+                }
+            elif [[ "${core}" == "sing-box" ]]; then
+                handleSingBox start transaction || {
+                    rm -rf "${stageDir}"
+                    echoContent red " ---> 已还原旧版 ${core} 二进制，但自动拉起失败，请手动检查日志"
+                    return 1
+                }
+            fi
+            rm -rf "${stageDir}"
+            echoContent green " ---> 已自动回滚到原版 ${core} 并恢复服务"
+            return 1
+        fi
+        rm -rf "${stageDir}"
+        echoContent red " ---> 回滚 ${core} 失败，请手动检查 ${liveBin}"
+        return 1
+    fi
+
+    rm -rf "${stageDir}"
+    echoContent green " ---> ${core} 已安全切换为 ${version}"
+}
 
 # 安装 sing-box
 installSingBox() {
@@ -3116,9 +3245,7 @@ updateXray() {
 
         echoContent green " ---> Xray-core版本:${version}"
 
-        installCoreRelease xray "${version}" || return 1
-        handleXray stop transaction || return 1
-        handleXray start transaction || return 1
+        upgradeCoreSafely xray "${version}" || return 1
     else
         echoContent green " ---> 当前版本:v$(/etc/v2ray-agent/xray/xray --version | awk '{print $2}' | head -1)"
 
@@ -3145,9 +3272,7 @@ updateXray() {
             if [[ "${rollbackXrayStatus}" == "y" ]]; then
                 echoContent green " ---> 当前Xray-core版本:$(/etc/v2ray-agent/xray/xray --version | awk '{print $2}' | head -1)"
 
-                installCoreRelease xray "${version}" || return 1
-                handleXray stop transaction || return 1
-                handleXray start transaction || return 1
+                upgradeCoreSafely xray "${version}" || return 1
             else
                 echoContent green " ---> 放弃回退版本"
             fi
@@ -3158,9 +3283,7 @@ updateXray() {
                 read -r -p "当前版本与最新版相同，是否重新安装？[y/n]:" reInstallXrayStatus
             fi
             if [[ "${reInstallXrayStatus}" == "y" ]]; then
-                installCoreRelease xray "${version}" || return 1
-                handleXray stop transaction || return 1
-                handleXray start transaction || return 1
+                upgradeCoreSafely xray "${version}" || return 1
             else
                 echoContent green " ---> 放弃重新安装"
             fi
@@ -3171,9 +3294,7 @@ updateXray() {
                 read -r -p "最新版本为:${version}，是否更新？[y/n]:" installXrayStatus
             fi
             if [[ "${installXrayStatus}" == "y" ]]; then
-                installCoreRelease xray "${version}" || return 1
-                handleXray stop transaction || return 1
-                handleXray start transaction || return 1
+                upgradeCoreSafely xray "${version}" || return 1
             else
                 echoContent green " ---> 放弃更新"
             fi
@@ -3388,6 +3509,10 @@ handleSingBox() {
 
 # 操作xray
 handleXray() {
+    # 停服/重启前自动将 Xray 内存中的实时用户流量增量持久化，避免重启后清零丢失。
+    if [[ "$1" == "stop" ]] && declare -F syncXrayUserTrafficStats >/dev/null 2>&1; then
+        syncXrayUserTrafficStats >/dev/null 2>&1 || true
+    fi
     # SOCKS5 transactions already validated and published Xray fragments.
     if [[ "$1" == start && "${3:-}" != staged ]]; then
         socks5OutboundRefreshXray || return 1
@@ -3435,7 +3560,7 @@ initXrayClients() {
       def credential: .id // .uuid // .auth // .password;
       (if $id!="" then . + [{uuid:$id,name:$name}] else . end) |
       map(credential as $id |
-        ((.email // .name // .username // "") | split("-")[0]) as $name |
+        ((.email // .name // .username // "") | sub("-[^-]*$";"")) as $name |
         if ($id|type)!="string" or $id=="" or $id=="null" then error("Missing account credential")
         elif $type=="0" then {"id":$id,"flow":"xtls-rprx-vision","email":($name+"-VLESS_TCP/TLS_Vision")}
         elif $type=="1" then {"id":$id,"email":($name+"-VLESS_WS")}
@@ -3457,7 +3582,7 @@ initSingBoxClients() {
       def credential: .id // .uuid // .auth // .password;
       (if $id!="" then . + [{uuid:$id,name:$name}] else . end) |
       map(credential as $id |
-        ((.email // .name // .username // "") | split("-")[0]) as $name |
+        ((.email // .name // .username // "") | sub("-[^-]*$";"")) as $name |
         if ($id|type)!="string" or $id=="" or $id=="null" then error("Missing account credential")
         elif $type=="0" then {"uuid":$id,"flow":"xtls-rprx-vision","name":($name+"-VLESS_TCP/TLS_Vision")}
         elif $type=="1" then {"uuid":$id,"name":($name+"-VLESS_WS")}
@@ -4749,6 +4874,21 @@ initXrayConfig() {
 EOF
     fi
 
+    if [[ ! -f "/etc/v2ray-agent/xray/conf/01_stats_api.json" ]]; then
+        cat <<EOF >/etc/v2ray-agent/xray/conf/01_stats_api.json
+{
+  "stats": {},
+  "api": {
+    "tag": "api",
+    "listen": "127.0.0.1:${xrayStatsApiPort:-10085}",
+    "services": [
+      "StatsService"
+    ]
+  }
+}
+EOF
+    fi
+
     if [[ ! -f "/etc/v2ray-agent/xray/conf/12_policy.json" ]]; then
 
         cat <<EOF >/etc/v2ray-agent/xray/conf/12_policy.json
@@ -4757,12 +4897,26 @@ EOF
       "levels": {
           "0": {
               "handshake": $((1 + RANDOM % 4)),
-              "connIdle": $((250 + RANDOM % 51))
+              "connIdle": $((250 + RANDOM % 51)),
+              "statsUserUplink": true,
+              "statsUserDownlink": true
           }
       }
   }
 }
 EOF
+    else
+        local policyTmp
+        policyTmp=$(mktemp /etc/v2ray-agent/xray/conf/.12_policy.XXXXXX) || return 1
+        if jq '.policy = (.policy // {}) |
+            .policy.levels = (.policy.levels // {"0":{}}) |
+            .policy.levels["0"] = (.policy.levels["0"] // {}) |
+            .policy.levels |= with_entries(.value += {statsUserUplink:true, statsUserDownlink:true})' \
+            /etc/v2ray-agent/xray/conf/12_policy.json >"${policyTmp}" && mv -f "${policyTmp}" /etc/v2ray-agent/xray/conf/12_policy.json; then
+            :
+        else
+            rm -f "${policyTmp}"
+        fi
     fi
 
     [[ -f "${configPath}z_direct_outbound.json" ]] || addXrayOutbound "z_direct_outbound"
@@ -5730,7 +5884,7 @@ defaultBase64Code() {
     local path=$6
     local outputRoot=${accountSubscriptionLocalRoot:-/etc/v2ray-agent/subscribe_local}
     local user=
-    user=$(echo "${email}" | awk -F "[-]" '{print $1}')
+    user=$(accountUserKey "${email}")
     if [[ "${type}" == "vlessXHTTPTLS" ]]; then
         local xhttpTLSURI
         xhttpTLSURI=$(buildVLESSXHTTPTLSURI "${add}" "${port}" "${id}" "${currentHost}" "${path}" "${currentXHTTPMode:-auto}" "${email}") || return 1
@@ -6255,10 +6409,10 @@ getRealitySubscriptionPort() {
     fi
 }
 
-# 从原始账号名得到现有订阅文件使用的用户键。
+# 去掉节点名最后的协议后缀，保留用户名中的连字符。
 accountUserKey() {
     local name=$1
-    printf '%s\n' "${name%%-*}"
+    printf '%s\n' "${name%-*}"
 }
 
 accountUserMatches() {
@@ -6300,16 +6454,109 @@ collectAccountUsers() {
     jq -c 'sort_by(.key)' <<<"${users}"
 }
 
+userPrefixStoreFile() {
+    printf '%s\n' "${userPrefixStorePath:-/etc/v2ray-agent/user_prefixes.json}"
+}
+
+readUserPrefixMap() {
+    local store
+    store=$(userPrefixStoreFile)
+    if [[ -f "${store}" ]]; then
+        jq -ce 'if type == "object" then . else {} end' "${store}" 2>/dev/null || printf '{}\n'
+    else
+        printf '{}\n'
+    fi
+}
+
+formatUserDisplayName() {
+    local key=$1 alias=${2:-}
+    if [[ -z "${alias}" ]]; then
+        alias=$(readUserPrefixMap | jq -r --arg key "${key}" '.[$key] // empty')
+    fi
+    if [[ -n "${alias}" ]]; then
+        printf '%s\n' "${alias}"
+    else
+        printf '%s\n' "${key}"
+    fi
+}
+
+setUserPrefix() {
+    local key=$1 prefix=$2 store storeDir tmpFile
+    store=$(userPrefixStoreFile)
+    storeDir=$(dirname -- "${store}")
+    mkdir -p "${storeDir}" || return 1
+    tmpFile=$(mktemp "${store}.XXXXXX") || return 1
+    if ! readUserPrefixMap | jq --arg key "${key}" --arg prefix "${prefix}" '
+        if $prefix == "" then del(.[$key]) else .[$key] = $prefix end' >"${tmpFile}"; then
+        rm -f "${tmpFile}"
+        return 1
+    fi
+    chmod 600 "${tmpFile}" || {
+        rm -f "${tmpFile}"
+        return 1
+    }
+    mv -f "${tmpFile}" "${store}" || {
+        rm -f "${tmpFile}"
+        return 1
+    }
+}
+
+userSuspendedStoreFile() {
+    printf '%s\n' "${userSuspendedStorePath:-/etc/v2ray-agent/user_suspended.json}"
+}
+
+readUserSuspendedMap() {
+    local store
+    store=$(userSuspendedStoreFile)
+    if [[ -f "${store}" ]]; then
+        jq -ce 'if type == "object" then . else {} end' "${store}" 2>/dev/null || printf '{}\n'
+    else
+        printf '{}\n'
+    fi
+}
+
+writeUserSuspendedEntry() {
+    local uuidValue=$1 entryJson=$2 store storeDir tmpFile
+    store=$(userSuspendedStoreFile)
+    storeDir=$(dirname -- "${store}")
+    mkdir -p "${storeDir}" || return 1
+    tmpFile=$(mktemp "${store}.XXXXXX") || return 1
+    if ! readUserSuspendedMap | jq --arg id "${uuidValue}" --argjson entry "${entryJson}" '
+        if $entry == null then del(.[$id]) else .[$id] = $entry end' >"${tmpFile}"; then
+        rm -f "${tmpFile}"
+        return 1
+    fi
+    chmod 600 "${tmpFile}" || {
+        rm -f "${tmpFile}"
+        return 1
+    }
+    mv -f "${tmpFile}" "${store}" || {
+        rm -f "${tmpFile}"
+        return 1
+    }
+}
+
+deleteUserSuspendedEntry() {
+    writeUserSuspendedEntry "$1" null
+}
+
 selectAccountUser() {
-    local users=$1 count index selected
+    local users=$1 count index selected prefixMap
     count=$(jq 'length' <<<"${users}") || return 1
     ((count > 0)) || {
         echoContent yellow " ---> 没有可查看的用户"
         return 2
     }
+    prefixMap=$(readUserPrefixMap)
     while :; do
         echoContent skyBlue "\n请选择要查看的用户:"
-        jq -r 'to_entries[] | "\(.key + 1).\(.value.key)"' <<<"${users}"
+        jq -r --argjson prefixes "${prefixMap}" '
+            to_entries[] |
+            .value.key as $key |
+            ($prefixes[$key] // "") as $alias |
+            (if $alias != "" then $alias else $key end) as $display |
+            (if .value.suspended == true then " [已停用]" else "" end) as $badge |
+            "\(.key + 1).\($display)\($badge)"' <<<"${users}"
         read -r -p "请输入:" selected || return 2
         case "${selected}" in
         '' | *[!0-9]*) echoContent red " ---> 选择无效，请重试" ;;
@@ -6317,6 +6564,8 @@ selectAccountUser() {
             index=$((10#${selected}))
             if ((index >= 1 && index <= count)); then
                 accountSelectionKey=$(jq -r --argjson index "$((index - 1))" '.[$index].key' <<<"${users}") || return 1
+                accountSelectionUUID=$(jq -r --argjson index "$((index - 1))" '.[$index].id // empty' <<<"${users}") || return 1
+                accountSelectionDisplay=$(formatUserDisplayName "${accountSelectionKey}")
                 return 0
             fi
             echoContent red " ---> 选择无效，请重试"
@@ -6947,18 +7196,51 @@ customUUID() {
         fi
 
         echoContent yellow "uuid：${currentCustomUUID}\n"
+    else
+        local checkUUID=
+        if [[ "${coreInstallType}" == "1" || "${coreInstallType}" == "2" ]]; then
+            checkUUID=$(collectAllManagedUsers | jq -r --arg id "${currentCustomUUID}" '.[] | select(.id == $id) | .key') || return 1
+        fi
 
+        if [[ -n "${checkUUID}" ]]; then
+            echoContent red " ---> UUID不可重复"
+            exit 0
+        fi
     fi
     [[ -n "$currentCustomUUID" && "$currentCustomUUID" != null ]]
 }
 
-# 自定义email
+# 自定义用户名，留空时沿用原8位随机编码。
 customUserEmail() {
-    read -r -p "请输入合法的email，[回车]随机email:" currentCustomEmail
+    read -r -p "请输入用户名（例：personal、xt9），[回车]使用原随机编码:" currentCustomEmail
     echo
     if [[ -z "${currentCustomEmail}" ]]; then
         currentCustomEmail="${currentCustomUUID}"
-        echoContent yellow "email: ${currentCustomEmail}\n"
+        currentCustomUserKey=${currentCustomUUID%%-*}
+        echoContent yellow "用户名: ${currentCustomUserKey}\n"
+    else
+        local normalizedName
+        normalizedName=$(printf '%s' "${currentCustomEmail}" | sed -E 's/^[[:space:]]+//; s/[[:space:]]+$//; s/[[:space:]]+/_/g')
+        currentCustomUserKey=${normalizedName}
+        currentCustomEmail=${currentCustomUserKey}
+        echoContent yellow "用户名: ${currentCustomUserKey}\n"
+        local checkEmail=
+        if [[ "${coreInstallType}" == "1" || "${coreInstallType}" == "2" ]]; then
+            local userKey
+            userKey=${currentCustomUserKey}
+            if [[ -z "${userKey}" || "${userKey}" == . || "${userKey}" == .. || "${userKey}" == */* || "${userKey}" == *$'\n'* || "${userKey}" == *$'\r'* ]]; then
+                echoContent red " ---> 用户名无法安全用于订阅路径"
+                return 1
+            fi
+            checkEmail=$(jq -cn --argjson active "$(collectAccountUsers)" --argjson suspended "$(readUserSuspendedMap)" --arg key "${userKey}" '
+                ([$active[] | select(.key == $key) | .key] +
+                 [$suspended[] | select(.key == $key) | .key])[0] // empty') || return 1
+        fi
+
+        if [[ -n "${checkEmail}" ]]; then
+            echoContent red " ---> 用户名不可重复"
+            exit 0
+        fi
     fi
 }
 
@@ -7029,7 +7311,7 @@ addManagedAccounts() (
         if ! jq -es --arg id "$currentCustomUUID" --arg key "$(accountUserKey "$currentCustomEmail")" '
           all(.[] | .inbounds[]? | (.settings.clients[]?,.settings.users[]?,.users[]?);
             (.id!=$id and .uuid!=$id and .auth!=$id and .password!=$id) and
-            ((.email // .name // .username // "") | split("-")[0] != $key))' "$work/"*.json >/dev/null; then
+            ((.email // .name // .username // "") | sub("-[^-]*$";"") != $key))' "$work/"*.json >/dev/null; then
             echoContent red " ---> UUID 或用户名重复，或无法读取账号配置"
             return 1
         fi
@@ -7044,80 +7326,939 @@ addManagedAccounts() (
     publishAccountFiles "$work" "${files[@]}"
 )
 
-# 添加用户
-addUser() {
-    read -r -p "请输入要添加的用户数量:" userNum
-    echo
-    if [[ ! "$userNum" =~ ^[1-9][0-9]*$ ]]; then
-        echoContent red " ---> 输入有误，请重新输入"
-        exit 0
+# 从已安装入站生成用户协议列表，编号随当前列表生成。
+collectInstalledUserProtocols() {
+    local dir file records='[]' entries
+    local seenFiles=$'\n'
+    for dir in "${xrayConfigPath:-${configPath}}" "${singBoxConfigPath}"; do
+        [[ -n "${dir}" && -d "${dir}" ]] || continue
+        for file in "${dir%/}/"*_inbounds.json; do
+            [[ -f "${file}" ]] || continue
+            case "${seenFiles}" in *$'\n'"${file}"$'\n'*) continue ;; esac
+            seenFiles+="${file}"$'\n'
+            entries=$(jq -c --arg file "${file}" '
+                [.inbounds | to_entries[] | .key as $index | .value as $inbound |
+                 ($inbound.protocol // $inbound.type) as $type |
+                 if ($inbound.settings.clients | type) == "array" and
+                    (["vless", "vmess", "trojan"] | index($type)) != null then
+                     {core:"xray", path:["inbounds",$index,"settings","clients"],
+                      identity:(if $type == "trojan" then "password" else "id" end),
+                      name:"email", clients:$inbound.settings.clients}
+                 elif ($inbound.settings.users | type) == "array" and
+                      $type == "hysteria" then
+                     {core:"xray", path:["inbounds",$index,"settings","users"],
+                      identity:"auth",
+                      name:"email", clients:$inbound.settings.users}
+                 elif ($inbound.users | type) == "array" and
+                      (["vless", "vmess", "trojan", "hysteria2", "tuic", "naive", "anytls"] | index($type)) != null then
+                     {core:"sing-box", path:["inbounds",$index,"users"],
+                      identity:(if (["vless","vmess","tuic"] | index($type)) != null then "uuid" else "password" end),
+                      name:(if $type == "naive" then "username" else "name" end), clients:$inbound.users}
+                 else empty end |
+                 . as $schema |
+                 ($file | split("/")[-1] | sub("^[0-9]+_";"") | sub("_inbounds.json$";"")) as $label |
+                 (($schema.clients[0][$schema.name] // "") | split("-")[1:] | last // "") as $suffix |
+                 ($schema.clients[0].flow //
+                    (if $type == "vless" and
+                        (($inbound.streamSettings.network // $inbound.transport.type // "tcp") | IN("tcp","raw")) and
+                        (($inbound.streamSettings.security // "") | IN("tls","reality")) then "xtls-rprx-vision"
+                     elif $type == "vless" and $schema.core == "sing-box" and
+                          $inbound.tls.enabled == true and $inbound.transport == null then "xtls-rprx-vision"
+                     else "" end)) as $flow |
+                 {file:$file, index:$index, core:$schema.core, path:$schema.path,
+                  identity:$schema.identity, name:$schema.name,
+                  credentials:(if $type == "tuic" then ["uuid","password"] else [$schema.identity] end),
+                  template:((if $flow != "" then {flow:$flow} else {} end) +
+                            (if $type == "vmess" and $schema.core == "xray" then {alterId:0} else {} end)),
+                  suffix:(if $suffix != "" then $suffix else ($label | gsub("-";"_")) end),
+                  label:($label | gsub("_";" "))}]
+            ' "${file}") || return 1
+            records=$(jq -c --argjson entries "${entries}" '. + $entries' <<<"${records}") || return 1
+        done
+    done
+    jq -c 'sort_by(.file,.index) | to_entries | map(.value + {choice:(.key + 1)})' <<<"${records}"
+}
+
+# 从所有已安装协议收集账号，包含只授权单个协议的用户。
+collectProtocolUserIdentities() {
+    local protocols entries users='[]' protocol file path identity name
+    protocols=$(collectInstalledUserProtocols) || return 1
+    while IFS= read -r protocol; do
+        file=$(jq -r '.file' <<<"${protocol}")
+        path=$(jq -c '.path' <<<"${protocol}")
+        identity=$(jq -r '.identity' <<<"${protocol}")
+        name=$(jq -r '.name' <<<"${protocol}")
+        entries=$(jq -c --argjson path "${path}" --arg identity "${identity}" --arg name "${name}" --argjson protocol "${protocol}" '
+            [getpath($path)[] | {id:.[$identity],key:((.[$name] // "") | sub("-[^-]*$";"")),
+                protocols:[($protocol | {choice,label,core})]} |
+             select(.id != null and .id != "" and .key != "")]' "${file}") || return 1
+        users=$(jq -c --argjson entries "${entries}" '. + $entries' <<<"${users}") || return 1
+    done < <(jq -c '.[]' <<<"${protocols}")
+    jq -c 'group_by(.id) | map({id:.[0].id,key:.[0].key,
+        protocols:([.[].protocols[]] | unique_by(.choice))}) | sort_by(.key,.id)' <<<"${users}"
+}
+
+readUserProtocols() {
+    local uuidValue=$1 protocols protocol choice file path identity selected='[]'
+    protocols=$(collectInstalledUserProtocols) || return 1
+    while IFS= read -r protocol; do
+        file=$(jq -r '.file' <<<"${protocol}")
+        path=$(jq -c '.path' <<<"${protocol}")
+        identity=$(jq -r '.identity' <<<"${protocol}")
+        choice=$(jq -r '.choice' <<<"${protocol}")
+        if jq -e --arg id "${uuidValue}" --argjson path "${path}" --arg identity "${identity}" \
+            'any(getpath($path)[]; .[$identity] == $id)' "${file}" >/dev/null; then
+            selected=$(jq -c --argjson choice "${choice}" '. + [$choice]' <<<"${selected}") || return 1
+        fi
+    done < <(jq -c '.[]' <<<"${protocols}")
+    printf '%s\n' "${selected}"
+}
+
+selectUserProtocols() {
+    local defaults=${1:-} protocols available selection
+    protocols=$(collectInstalledUserProtocols) || return 1
+    available=$(jq -c '[.[].choice]' <<<"${protocols}") || return 1
+    if [[ "${available}" == '[]' ]]; then
+        echoContent red " ---> 未找到已安装且支持用户订阅的协议"
+        return 1
+    fi
+    echoContent skyBlue "\n请选择该用户允许使用的已安装协议："
+    jq -r '.[] | "\(.choice).\(.label) [\(.core)]"' <<<"${protocols}"
+    if [[ -z "${defaults}" || "${defaults}" == '[]' ]]; then
+        defaults=${available}
+    fi
+    defaults=$(jq -r 'join(",")' <<<"${defaults}") || return 1
+    read -r -p "请输入当前列表编号，可多选（例：1,3），[回车]使用 ${defaults}:" selection || return 1
+    selection=${selection// /}
+    selection=${selection:-${defaults}}
+    if ! selectedUserProtocols=$(jq -cen --arg selection "${selection}" --argjson available "${available}" '
+        select($selection | test("^[0-9]+(,[0-9]+)*$")) |
+        ($selection | split(",") | map(tonumber) | unique) as $requested |
+        select((($requested - $available) | length) == 0) | $requested'); then
+        echoContent red " ---> 请选择当前列表中的编号，使用英文逗号分隔"
+        return 1
+    fi
+}
+
+# 只修改指定用户的授权；复用现有配置检查、备份恢复和事务重启。
+setUserProtocols() {
+    local uuidValue=$1 userKey=$2 selected=$3 protocols
+    local backupDir file tmpFile position=0 failed=false
+    local -a files=()
+    protocols=$(collectInstalledUserProtocols) || return 1
+    backupDir=$(mktemp -d "${TMPDIR:-/tmp}/v2ray-agent-user-protocols.XXXXXX") || return 1
+    mapfile -t files < <(jq -r '[.[].file] | unique[]' <<<"${protocols}")
+    for file in "${files[@]}"; do
+        if ! cp -p "${file}" "${backupDir}/${position}.backup" ||
+            ! jq -e --arg id "${uuidValue}" --arg user "${userKey}" --arg file "${file}" \
+                --argjson protocols "${protocols}" --argjson selected "${selected}" '
+                reduce ($protocols[] | select(.file == $file)) as $protocol (.;
+                    getpath($protocol.path) as $clients |
+                    setpath($protocol.path;
+                        if ($selected | index($protocol.choice)) != null then
+                            if any($clients[]; .[$protocol.identity] == $id) then $clients
+                            else $clients + [
+                                (reduce $protocol.credentials[] as $field ($protocol.template; .[$field] = $id)) |
+                                .[$protocol.name] = ($user + "-" + $protocol.suffix)
+                            ] end
+                        else [$clients[] | select(.[$protocol.identity] != $id)] end))' \
+                "${file}" >"${backupDir}/${position}.json"; then
+            rm -rf "${backupDir}"
+            return 1
+        fi
+        position=$((position + 1))
+    done
+    if declare -F socks5OutboundCheckUserRemoval >/dev/null 2>&1; then
+        position=0
+        for file in "${files[@]}"; do
+            local userCore=xray
+            [[ "${file}" != "${singBoxConfigPath}"* || -z "${singBoxConfigPath}" ]] || userCore=sing-box
+            if jq -e --arg file "${file}" --argjson protocols "${protocols}" --argjson selected "${selected}" '
+                .inbounds as $inbounds |
+                .inbounds = [
+                    $protocols[] | . as $protocol |
+                    select($protocol.file == $file and (($selected | index($protocol.choice)) == null)) |
+                    $inbounds[$protocol.index]
+                ] | select((.inbounds | length) > 0)' "${backupDir}/${position}.backup" >"${backupDir}/${position}.removed.json"; then
+                if ! socks5OutboundCheckUserRemoval "${userCore}" "${backupDir}/${position}.removed.json" uuid "${uuidValue}"; then
+                    rm -rf "${backupDir}"
+                    return 1
+                fi
+            fi
+            position=$((position + 1))
+        done
+    fi
+    position=0
+    for file in "${files[@]}"; do
+        if ! cmp -s "${backupDir}/${position}.backup" "${backupDir}/${position}.json"; then
+            tmpFile=$(mktemp "${file}.users.XXXXXX") || { failed=true; break; }
+            if ! cp -p "${file}" "${tmpFile}" ||
+                ! cat "${backupDir}/${position}.json" >"${tmpFile}" ||
+                ! mv -f "${tmpFile}" "${file}"; then
+                rm -f "${tmpFile}"
+                failed=true
+                break
+            fi
+        fi
+        position=$((position + 1))
+    done
+    if [[ "${failed}" == false && "${coreInstallType}" == "1" ]] && ! "${ctlPath}" run -test -confdir "${xrayConfigPath:-${configPath}}"; then
+        failed=true
+    fi
+    if [[ "${failed}" == false && -n "${singBoxConfigPath}" ]]; then
+        local singBoxCtl="${singBoxConfigPath%/conf/config/}/sing-box"
+        if ! "${singBoxCtl}" merge "${backupDir}/sing-box.json" -C "${singBoxConfigPath}" -D "${singBoxConfigPath%config/}" ||
+            (declare -F socks5OutboundPrepareSingBoxMerged >/dev/null 2>&1 &&
+                ! socks5OutboundPrepareSingBoxMerged "${backupDir}/sing-box.json" "${backupDir}" "${singBoxConfigPath%/}") ||
+            ! "${singBoxCtl}" check -c "${backupDir}/sing-box.json" -D "${singBoxConfigPath%config/}"; then
+            failed=true
+        fi
+    fi
+    if [[ "${failed}" == true ]]; then
+        if restoreAccountFiles "${backupDir}" "${files[@]}"; then
+            rm -rf "${backupDir}"
+        else
+            echoContent red " ---> 恢复配置失败，备份保留在： ${backupDir}"
+        fi
+        return 1
+    fi
+    if ! reloadCore transaction; then
+        if restoreAccountFiles "${backupDir}" "${files[@]}" && reloadCore transaction; then
+            rm -rf "${backupDir}"
+        else
+            echoContent red " ---> 恢复服务失败，备份保留在： ${backupDir}"
+        fi
+        return 1
+    fi
+    rm -rf "${backupDir}"
+}
+
+refreshUserSubscriptions() {
+    readNginxSubscribe
+    if [[ -n "${subscribePort}" ]] && ! subscribe false; then
+        echoContent red " ---> 用户授权已生效，但订阅刷新失败，请使用 6.生成/更新订阅重试"
+        return 1
+    fi
+}
+
+addProtocolUsers() {
+    local count userKey
+    read -r -p "请输入要添加的用户数量:" count || return 1
+    if [[ ! "${count}" =~ ^[1-9][0-9]*$ ]]; then
+        echoContent red " ---> 请输入大于零的用户数量"
+        return 1
     fi
     readInstallType
-    addManagedAccounts "$userNum" || return 1
+    while ((count > 0)); do
+        readConfigHostPathUUID
+        customUUID || return 1
+        customUserEmail || return 1
+        selectUserProtocols || return 1
+        userKey=${currentCustomUserKey}
+        setUserProtocols "${currentCustomUUID}" "${userKey}" "${selectedUserProtocols}" || return 1
+        refreshUserSubscriptions || return 1
+        count=$((count - 1))
+    done
     echoContent green " ---> 添加完成"
-    readNginxSubscribe
-    if [[ -n "${subscribePort}" ]]; then
-        subscribe false || return 1
+    manageAccount 1
+}
+
+manageUserProtocols() {
+    readInstallType
+    local users current
+    users=$(collectProtocolUserIdentities) || return 1
+    selectAccountUser "${users}" || return 0
+    current=$(readUserProtocols "${accountSelectionUUID}") || return 1
+    echoContent yellow " ---> 当前用户：${accountSelectionDisplay:-${accountSelectionKey}}，已授权协议：$(jq -r 'join(",")' <<<"${current}")"
+    selectUserProtocols "${current}" || return 1
+    setUserProtocols "${accountSelectionUUID}" "${accountSelectionKey}" "${selectedUserProtocols}" || return 1
+    echoContent green " ---> 用户协议已更新"
+    refreshUserSubscriptions || return 1
+    manageAccount 1
+}
+
+manageUserPrefix() {
+    readInstallType
+    local users currentPrefix newPrefix
+    users=$(collectAllManagedUsers) || return 1
+    selectAccountUser "${users}" || return 0
+    currentPrefix=$(readUserPrefixMap | jq -r --arg key "${accountSelectionKey}" '.[$key] // empty')
+    if [[ -n "${currentPrefix}" ]]; then
+        echoContent yellow " ---> 当前用户：${currentPrefix}（原始编码：${accountSelectionKey}）"
+    else
+        echoContent yellow " ---> 当前用户：${accountSelectionKey}（未设置备注名称）"
+    fi
+    read -r -p "请输入备注名称（例：personal、xt9），输入 - 清空，[回车]取消:" newPrefix || return 0
+    if [[ -z "${newPrefix}" ]]; then
+        echoContent yellow " ---> 已取消修改"
+        return 0
+    fi
+    if [[ "${newPrefix}" == "-" ]]; then
+        setUserPrefix "${accountSelectionKey}" "" || return 1
+        echoContent green " ---> 已清空用户 ${accountSelectionKey} 的备注名称"
+    else
+        newPrefix=$(printf '%s' "${newPrefix}" | sed -E 's/^[[:space:]]+//; s/[[:space:]]+$//; s/[[:space:]]+/_/g')
+        if [[ -z "${newPrefix}" || "${newPrefix}" == . || "${newPrefix}" == .. || "${newPrefix}" == */* || "${newPrefix}" == *$'\n'* || "${newPrefix}" == *$'\r'* ]]; then
+            echoContent red " ---> 备注名称包含非法字符"
+            return 1
+        fi
+        setUserPrefix "${accountSelectionKey}" "${newPrefix}" || return 1
+        echoContent green " ---> 已更新显示名称：$(formatUserDisplayName "${accountSelectionKey}" "${newPrefix}")（不影响现有订阅链接）"
     fi
     manageAccount 1
 }
+
+# 合并当前活跃用户与已停用用户，便于统一展示、删除和停用恢复管理。
+collectAllManagedUsers() {
+    local active suspended
+    active=$(collectProtocolUserIdentities) || return 1
+    suspended=$(readUserSuspendedMap) || return 1
+    jq -cn --argjson active "${active}" --argjson suspended "${suspended}" '
+        ($active | map(. + {suspended:false})) as $activeList |
+        ($activeList | map(.id)) as $activeIds |
+        ([$suspended | to_entries[] | .value as $entry | select(($activeIds | index($entry.id)) == null) |
+          {id:$entry.id, key:$entry.key, protocols:($entry.protocols // []), suspended:true, suspendedAt:($entry.suspendedAt // "")}]) as $suspendedList |
+        ($activeList + $suspendedList) | sort_by(.key, .id)'
+}
+
+# 停用指定用户：保存当前已授权协议快照并立即撤销所有入站权限（保留 UUID 与订阅键）。
+suspendUser() {
+    local uuidValue=$1 userKey=$2
+    local protocols current snapshot entry
+    protocols=$(collectInstalledUserProtocols) || return 1
+    current=$(readUserProtocols "${uuidValue}") || return 1
+    if [[ "${current}" == '[]' ]]; then
+        echoContent red " ---> 该用户当前没有已启用的协议，无需停用"
+        return 1
+    fi
+    snapshot=$(jq -cn --argjson protocols "${protocols}" --argjson selected "${current}" '
+        [$protocols[] | . as $p | select(($selected | index($p.choice)) != null) |
+         {file:.file, index:.index, label:.label, core:.core}]') || return 1
+    if ! setUserProtocols "${uuidValue}" "${userKey}" '[]'; then
+        echoContent red " ---> 停用用户失败，配置已恢复"
+        return 1
+    fi
+    entry=$(jq -cn --arg id "${uuidValue}" --arg key "${userKey}" \
+        --arg at "$(date -Iseconds 2>/dev/null || date)" --argjson protocols "${snapshot}" \
+        '{id:$id, key:$key, suspendedAt:$at, protocols:$protocols}') || return 1
+    writeUserSuspendedEntry "${uuidValue}" "${entry}" || return 1
+    refreshUserSubscriptions || return 1
+}
+
+# 恢复已停用用户：按快照匹配当前仍已安装的入站协议并一键还原权限。
+resumeUser() {
+    local uuidValue=$1
+    local suspended entry userKey protocols selected missing
+    suspended=$(readUserSuspendedMap) || return 1
+    entry=$(jq -ce --arg id "${uuidValue}" '.[$id] // empty' <<<"${suspended}") || {
+        echoContent red " ---> 未找到该用户的停用记录"
+        return 1
+    }
+    userKey=$(jq -r '.key' <<<"${entry}") || return 1
+    protocols=$(collectInstalledUserProtocols) || return 1
+    selected=$(jq -cn --argjson protocols "${protocols}" --argjson saved "$(jq -c '.protocols // []' <<<"${entry}")" '
+        [$protocols[] | . as $p |
+         select(any($saved[]; .file == $p.file and .index == $p.index)) | $p.choice] | unique') || return 1
+    if [[ "${selected}" == '[]' ]]; then
+        echoContent red " ---> 原已授权协议均已卸载，无法自动恢复，请使用 4.添加用户重新授权"
+        return 1
+    fi
+    missing=$(jq -rn --argjson protocols "${protocols}" --argjson saved "$(jq -c '.protocols // []' <<<"${entry}")" '
+        [$saved[] | . as $s |
+         select(any($protocols[]; .file == $s.file and .index == $s.index) | not) |
+         "\(.label) [\(.core)]"] | join("、")')
+    if ! setUserProtocols "${uuidValue}" "${userKey}" "${selected}"; then
+        echoContent red " ---> 恢复用户失败，配置已恢复"
+        return 1
+    fi
+    deleteUserSuspendedEntry "${uuidValue}" || return 1
+    if [[ -n "${missing}" ]]; then
+        echoContent yellow " ---> 注意：以下原协议已卸载，未恢复：${missing}"
+    fi
+    refreshUserSubscriptions || return 1
+}
+
+manageUserSuspension() {
+    readInstallType
+    local users isSuspended displayName
+    users=$(collectAllManagedUsers) || return 1
+    selectAccountUser "${users}" || return 0
+    isSuspended=$(jq -r --arg id "${accountSelectionUUID}" '.[] | select(.id == $id) | .suspended' <<<"${users}")
+    displayName=${accountSelectionDisplay:-${accountSelectionKey}}
+    if [[ "${isSuspended}" == "true" ]]; then
+        if ! resumeUser "${accountSelectionUUID}"; then
+            return 1
+        fi
+        echoContent green " ---> 已恢复用户 ${displayName} 的原协议授权"
+    else
+        if ! suspendUser "${accountSelectionUUID}" "${accountSelectionKey}"; then
+            return 1
+        fi
+        echoContent green " ---> 已停用用户 ${displayName}（原协议授权已保存，可随时一键恢复）"
+    fi
+    manageAccount 1
+}
+
+xrayStatsApiConfigFile() {
+    local dir=${xrayConfigPath:-${configPath}}
+    printf '%s01_stats_api.json\n' "${dir%/}/"
+}
+
+xrayPolicyConfigFile() {
+    local dir=${xrayConfigPath:-${configPath}}
+    printf '%s12_policy.json\n' "${dir%/}/"
+}
+
+getXrayStatsApiAddress() {
+    local statsFile
+    statsFile=$(xrayStatsApiConfigFile)
+    if [[ -f "${statsFile}" ]]; then
+        jq -r '.api.listen // empty' "${statsFile}" 2>/dev/null
+    fi
+}
+
+userTrafficStoreFile() {
+    printf '%s\n' "${userTrafficStorePath:-/etc/v2ray-agent/user_traffic.json}"
+}
+
+readUserTrafficStore() {
+    local store
+    store=$(userTrafficStoreFile)
+    if [[ -f "${store}" ]]; then
+        jq -ce 'if type == "object" and (.users | type) == "object" then . else {version:1, updatedAt:"", users:{}} end' \
+            "${store}" 2>/dev/null || printf '{"version":1,"updatedAt":"","users":{}}\n'
+    else
+        printf '{"version":1,"updatedAt":"","users":{}}\n'
+    fi
+}
+
+writeUserTrafficStore() {
+    local payload=$1 store storeDir tmpFile
+    store=$(userTrafficStoreFile)
+    storeDir=$(dirname -- "${store}")
+    mkdir -p "${storeDir}" || return 1
+    tmpFile=$(mktemp "${store}.XXXXXX") || return 1
+    if ! printf '%s\n' "${payload}" | jq . >"${tmpFile}"; then
+        rm -f "${tmpFile}"
+        return 1
+    fi
+    chmod 600 "${tmpFile}" || {
+        rm -f "${tmpFile}"
+        return 1
+    }
+    mv -f "${tmpFile}" "${store}" || {
+        rm -f "${tmpFile}"
+        return 1
+    }
+}
+
+installTrafficStatsCron() {
+    command -v crontab >/dev/null 2>&1 || return 0
+    local currentCron tmpCron
+    currentCron=$(crontab -l 2>/dev/null || true)
+    if grep -q "install.sh SyncTraffic" <<<"${currentCron}"; then
+        return 0
+    fi
+    tmpCron=$(mktemp "${TMPDIR:-/tmp}/v2ray-agent-traffic-cron.XXXXXX") || return 1
+    {
+        if [[ -n "${currentCron}" ]]; then
+            printf '%s\n' "${currentCron}" | grep -v "install.sh SyncTraffic" || true
+        fi
+        printf '*/5 * * * * /bin/bash /etc/v2ray-agent/install.sh SyncTraffic >/dev/null 2>&1\n'
+    } >"${tmpCron}"
+    crontab "${tmpCron}" >/dev/null 2>&1
+    local status=$?
+    rm -f "${tmpCron}"
+    return "${status}"
+}
+
+removeTrafficStatsCron() {
+    command -v crontab >/dev/null 2>&1 || return 0
+    local currentCron tmpCron filtered
+    currentCron=$(crontab -l 2>/dev/null || true)
+    grep -q "install.sh SyncTraffic" <<<"${currentCron}" || return 0
+    tmpCron=$(mktemp "${TMPDIR:-/tmp}/v2ray-agent-traffic-cron.XXXXXX") || return 1
+    filtered=$(printf '%s\n' "${currentCron}" | grep -v "install.sh SyncTraffic" || true)
+    if [[ -n "${filtered}" ]]; then
+        printf '%s\n' "${filtered}" >"${tmpCron}"
+    else
+        : >"${tmpCron}"
+    fi
+    crontab "${tmpCron}" >/dev/null 2>&1
+    local status=$?
+    rm -f "${tmpCron}"
+    return "${status}"
+}
+
+# 原子收割 Xray 内存中的实时增量并累加写入按日/按月/累计持久化文件。
+syncXrayUserTrafficStats() {
+    local server store lockDir rawStats currentStore updatedStore today month nowTs
+    server=$(getXrayStatsApiAddress)
+    [[ -n "${server}" ]] || return 2
+    store=$(userTrafficStoreFile)
+    mkdir -p "$(dirname -- "${store}")" || return 1
+    lockDir="${store}.lock"
+    local attempts=0
+    while ! mkdir "${lockDir}" 2>/dev/null; do
+        attempts=$((attempts + 1))
+        if ((attempts >= 20)); then
+            return 1
+        fi
+        sleep 0.1
+    done
+    rawStats=$("${ctlPath}" api statsquery --server="${server}" -pattern="user>>>" -reset=true 2>/dev/null) || {
+        rmdir "${lockDir}" 2>/dev/null || true
+        return 1
+    }
+    [[ -n "${rawStats}" ]] || rawStats='{}'
+    today=${trafficStatsToday:-$(date +%F)}
+    month=${today:0:7}
+    nowTs=$(date -Iseconds 2>/dev/null || date)
+    currentStore=$(readUserTrafficStore)
+    updatedStore=$(jq -cn --argjson store "${currentStore}" --argjson raw "${rawStats}" \
+        --arg today "${today}" --arg month "${month}" --arg now "${nowTs}" '
+        (reduce ($raw.stat // [])[] as $item ({};
+            ($item.name | capture("^user>>>(?<email>.+)>>>traffic>>>(?<dir>uplink|downlink)$") // null) as $m |
+            if $m == null then .
+            else
+                ($m.email | sub("-[^-]*$";"")) as $key |
+                (($item.value // 0) | tonumber) as $val |
+                if $val > 0 then
+                    .[$key] = ((.[$key] // {uplink:0, downlink:0}) | .[$m.dir] += $val)
+                else . end
+            end)) as $delta |
+        reduce ($delta | to_entries[]) as $entry ($store;
+            $entry.key as $k | $entry.value as $d |
+            .users[$k] = (
+                (.users[$k] // {total:{uplink:0,downlink:0}, monthly:{}, daily:{}}) |
+                .total.uplink = ((.total.uplink // 0) + $d.uplink) |
+                .total.downlink = ((.total.downlink // 0) + $d.downlink) |
+                .monthly[$month].uplink = ((.monthly[$month].uplink // 0) + $d.uplink) |
+                .monthly[$month].downlink = ((.monthly[$month].downlink // 0) + $d.downlink) |
+                .daily[$today].uplink = ((.daily[$today].uplink // 0) + $d.uplink) |
+                .daily[$today].downlink = ((.daily[$today].downlink // 0) + $d.downlink)
+            )) |
+        .version = 1 | .updatedAt = $now') || {
+        rmdir "${lockDir}" 2>/dev/null || true
+        return 1
+    }
+    writeUserTrafficStore "${updatedStore}" || {
+        rmdir "${lockDir}" 2>/dev/null || true
+        return 1
+    }
+    rmdir "${lockDir}" 2>/dev/null || true
+}
+
+resetAllUserTrafficStats() {
+    local server nowTs emptyStore
+    server=$(getXrayStatsApiAddress)
+    if [[ -n "${server}" ]]; then
+        "${ctlPath}" api statsquery --server="${server}" -pattern="user>>>" -reset=true >/dev/null 2>&1 || true
+    fi
+    nowTs=$(date -Iseconds 2>/dev/null || date)
+    emptyStore=$(jq -cn --arg now "${nowTs}" '{version:1, updatedAt:$now, users:{}}') || return 1
+    writeUserTrafficStore "${emptyStore}"
+}
+
+enableXrayTrafficStats() {
+    local port=${1:-${xrayStatsApiPort:-10085}}
+    if [[ "${coreInstallType}" != "1" ]]; then
+        echoContent red " ---> 流量统计目前仅支持 Xray 核心"
+        return 1
+    fi
+    if [[ ! "${port}" =~ ^[0-9]+$ ]] || ((port < 1024 || port > 65535)); then
+        echoContent red " ---> API 端口不合法（范围 1024-65535）"
+        return 1
+    fi
+    local statsFile policyFile backupDir hadStats=false hadPolicy=false failed=false
+    statsFile=$(xrayStatsApiConfigFile)
+    policyFile=$(xrayPolicyConfigFile)
+    backupDir=$(mktemp -d "${TMPDIR:-/tmp}/v2ray-agent-stats.XXXXXX") || return 1
+    if [[ -f "${statsFile}" ]]; then
+        hadStats=true
+        cp -p "${statsFile}" "${backupDir}/stats.backup" || { rm -rf "${backupDir}"; return 1; }
+    fi
+    if [[ -f "${policyFile}" ]]; then
+        hadPolicy=true
+        cp -p "${policyFile}" "${backupDir}/policy.backup" || { rm -rf "${backupDir}"; return 1; }
+    fi
+
+    jq -n --arg listen "127.0.0.1:${port}" '
+        {stats:{}, api:{tag:"api", listen:$listen, services:["StatsService"]}}' >"${backupDir}/stats.new" || failed=true
+    if [[ "${failed}" == false ]]; then
+        if [[ "${hadPolicy}" == true ]]; then
+            jq '.policy = (.policy // {}) |
+                .policy.levels = (.policy.levels // {"0":{}}) |
+                .policy.levels["0"] = (.policy.levels["0"] // {}) |
+                .policy.levels |= with_entries(.value += {statsUserUplink:true, statsUserDownlink:true})' \
+                "${policyFile}" >"${backupDir}/policy.new" || failed=true
+        else
+            jq -n '{policy:{levels:{"0":{handshake:4, connIdle:300, statsUserUplink:true, statsUserDownlink:true}}}}' \
+                >"${backupDir}/policy.new" || failed=true
+        fi
+    fi
+
+    if [[ "${failed}" == false ]]; then
+        if ! install -m 600 "${backupDir}/stats.new" "${statsFile}" ||
+            ! install -m 600 "${backupDir}/policy.new" "${policyFile}"; then
+            failed=true
+        fi
+    fi
+    if [[ "${failed}" == false ]] && ! "${ctlPath}" run -test -confdir "${xrayConfigPath:-${configPath}}"; then
+        failed=true
+    fi
+    if [[ "${failed}" == false ]] && ! reloadCore transaction; then
+        failed=true
+    fi
+    if [[ "${failed}" == true ]]; then
+        if [[ "${hadStats}" == true ]]; then cp -p "${backupDir}/stats.backup" "${statsFile}"; else rm -f "${statsFile}"; fi
+        if [[ "${hadPolicy}" == true ]]; then cp -p "${backupDir}/policy.backup" "${policyFile}"; else rm -f "${policyFile}"; fi
+        reloadCore transaction >/dev/null 2>&1 || true
+        rm -rf "${backupDir}"
+        echoContent red " ---> 开启流量统计失败，已恢复原配置"
+        return 1
+    fi
+    rm -rf "${backupDir}"
+    installTrafficStatsCron || true
+    echoContent green " ---> 已开启 Xray 流量统计（监听 127.0.0.1:${port}，已启用每5分钟与重启前自动持久化）"
+}
+
+disableXrayTrafficStats() {
+    if [[ "${coreInstallType}" != "1" ]]; then
+        echoContent red " ---> 流量统计目前仅支持 Xray 核心"
+        return 1
+    fi
+    local statsFile policyFile backupDir hadStats=false hadPolicy=false failed=false
+    statsFile=$(xrayStatsApiConfigFile)
+    policyFile=$(xrayPolicyConfigFile)
+    if [[ ! -f "${statsFile}" ]]; then
+        echoContent yellow " ---> 当前未开启流量统计"
+        return 0
+    fi
+    syncXrayUserTrafficStats >/dev/null 2>&1 || true
+    backupDir=$(mktemp -d "${TMPDIR:-/tmp}/v2ray-agent-stats.XXXXXX") || return 1
+    hadStats=true
+    cp -p "${statsFile}" "${backupDir}/stats.backup" || { rm -rf "${backupDir}"; return 1; }
+    if [[ -f "${policyFile}" ]]; then
+        hadPolicy=true
+        cp -p "${policyFile}" "${backupDir}/policy.backup" || { rm -rf "${backupDir}"; return 1; }
+        jq 'if (.policy.levels | type) == "object" then
+                .policy.levels |= with_entries(.value |= del(.statsUserUplink, .statsUserDownlink, .statsUserOnline))
+            else . end' "${policyFile}" >"${backupDir}/policy.new" || failed=true
+    fi
+    if [[ "${failed}" == false ]]; then
+        rm -f "${statsFile}" || failed=true
+        if [[ "${hadPolicy}" == true ]] && ! install -m 600 "${backupDir}/policy.new" "${policyFile}"; then
+            failed=true
+        fi
+    fi
+    if [[ "${failed}" == false ]] && ! "${ctlPath}" run -test -confdir "${xrayConfigPath:-${configPath}}"; then
+        failed=true
+    fi
+    if [[ "${failed}" == false ]] && ! reloadCore transaction; then
+        failed=true
+    fi
+    if [[ "${failed}" == true ]]; then
+        [[ "${hadStats}" != true ]] || cp -p "${backupDir}/stats.backup" "${statsFile}"
+        [[ "${hadPolicy}" != true ]] || cp -p "${backupDir}/policy.backup" "${policyFile}"
+        reloadCore transaction >/dev/null 2>&1 || true
+        rm -rf "${backupDir}"
+        echoContent red " ---> 关闭流量统计失败，已恢复原配置"
+        return 1
+    fi
+    rm -rf "${backupDir}"
+    removeTrafficStatsCron || true
+    echoContent green " ---> 已关闭 Xray 流量统计（历史记录仍保留在 $(userTrafficStoreFile)）"
+}
+
+queryXrayUserTrafficStats() {
+    local mode=${1:-summary} target=${2:-} store users prefixMap today month
+    if [[ -n "$(getXrayStatsApiAddress)" ]]; then
+        if ! syncXrayUserTrafficStats; then
+            echoContent yellow " ---> 当前无法连接 Xray 实时统计接口，以下为已持久化的历史数据" >&2
+        fi
+    fi
+    today=${trafficStatsToday:-$(date +%F)}
+    month=${today:0:7}
+    [[ "${mode}" != "month" || -n "${target}" ]] || target=${month}
+    [[ "${mode}" != "day" || -n "${target}" ]] || target=${today}
+    store=$(readUserTrafficStore)
+    users=$(collectAllManagedUsers) || return 1
+    prefixMap=$(readUserPrefixMap) || return 1
+    jq -cn --arg mode "${mode}" --arg target "${target}" --arg today "${today}" --arg month "${month}" \
+        --argjson store "${store}" --argjson users "${users}" --argjson prefixes "${prefixMap}" '
+        def fixed3:
+            ((. * 1000) | round) as $scaled |
+            ($scaled / 1000 | floor | tostring) + "." +
+            ((($scaled % 1000) | tostring) | if length == 1 then "00" + . elif length == 2 then "0" + . else . end);
+        def human:
+            if . >= 1099511627776 then ((. / 1099511627776) | fixed3) + " TB"
+            elif . >= 1073741824 then ((. / 1073741824) | fixed3) + " GB"
+            elif . >= 1048576 then ((. / 1048576) | fixed3) + " MB"
+            elif . >= 1024 then ((. / 1024) | fixed3) + " KB"
+            else (tostring + " B") end;
+        def bucket($obj): {uplink:($obj.uplink // 0), downlink:($obj.downlink // 0), total:(($obj.uplink // 0) + ($obj.downlink // 0))};
+        ($users | map({key:.key, suspended:(.suspended // false)}) | INDEX(.key)) as $meta |
+        (($users | map(.key)) + (($store.users // {}) | keys) | unique) |
+        map(. as $key |
+            (($store.users // {})[$key] // {}) as $rec |
+            ($prefixes[$key] // "") as $alias |
+            (bucket($rec.daily[$today] // {})) as $dayB |
+            (bucket($rec.monthly[$month] // {})) as $monB |
+            (bucket($rec.total // {})) as $totB |
+            (if $mode == "month" then bucket($rec.monthly[$target] // {})
+             elif $mode == "day" then bucket($rec.daily[$target] // {})
+             else $totB end) as $focus |
+            {key:$key,
+             display:(if $alias != "" then $alias else $key end),
+             suspended:($meta[$key].suspended // false),
+             today:$dayB,
+             month:$monB,
+             total:$totB,
+             focus:$focus,
+             todayHuman:($dayB.total | human),
+             todayUpHuman:($dayB.uplink | human),
+             todayDownHuman:($dayB.downlink | human),
+             monthHuman:($monB.total | human),
+             totalHuman:($totB.total | human),
+             uplinkHuman:($focus.uplink | human),
+             downlinkHuman:($focus.downlink | human),
+             focusTotalHuman:($focus.total | human),
+             recentDays:(($rec.daily // {}) | to_entries | sort_by(.key) | reverse | .[:7] |
+                map({date:.key, uplink:(.value.uplink // 0), downlink:(.value.downlink // 0),
+                     total:((.value.uplink // 0) + (.value.downlink // 0)),
+                     upHuman:((.value.uplink // 0) | human),
+                     downHuman:((.value.downlink // 0) | human),
+                     totalHuman:(((.value.uplink // 0) + (.value.downlink // 0)) | human)}))}) |
+        sort_by(-.focus.total, -.total.total, .display)'
+}
+
+viewXrayUserTrafficStats() {
+    local today month report
+    today=${trafficStatsToday:-$(date +%F)}
+    month=${today:0:7}
+    report=$(queryXrayUserTrafficStats summary) || return $?
+    echoContent skyBlue "\n各用户流量总览（今日：${today} / 本月：${month} / 累计，重启不丢失）："
+    jq -r '
+        def dw:
+            explode | map(
+                if (. >= 4352 and . <= 4447) or (. >= 11904 and . <= 42191) or
+                   (. >= 44032 and . <= 55203) or (. >= 63744 and . <= 64255) or
+                   (. >= 65040 and . <= 65135) or (. >= 65281 and . <= 65376) or
+                   (. >= 65504 and . <= 65510) then 2 else 1 end
+            ) | add // 0;
+        def rpad($w): . + (" " * ([($w - dw), 0] | max));
+        def lpad($w): (" " * ([($w - dw), 0] | max)) + .;
+        map(. + {label:(.display + (if .suspended then " [已停用]" else "" end))}) as $rows |
+        ($rows | map(.label | dw) | max // 0) as $wName |
+        ($rows | map(.todayHuman | dw) | max // 0) as $wToday |
+        ($rows | map(.todayUpHuman | dw) | max // 0) as $wUp |
+        ($rows | map(.todayDownHuman | dw) | max // 0) as $wDown |
+        ($rows | map(.monthHuman | dw) | max // 0) as $wMonth |
+        ($rows | map(.totalHuman | dw) | max // 0) as $wTotal |
+        $rows[] |
+        "用户：\(.label | rpad($wName)) | 今日：\(.todayHuman | lpad($wToday)) (↑\(.todayUpHuman | lpad($wUp)) ↓\(.todayDownHuman | lpad($wDown))) | 本月：\(.monthHuman | lpad($wMonth)) | 累计：\(.totalHuman | lpad($wTotal))"' <<<"${report}"
+}
+
+viewXrayTrafficByMonth() {
+    local targetMonth=${1:-${trafficStatsToday:+${trafficStatsToday:0:7}}} report
+    [[ -n "${targetMonth}" ]] || targetMonth=$(date +%Y-%m)
+    report=$(queryXrayUserTrafficStats month "${targetMonth}") || return $?
+    echoContent skyBlue "\n按月用户流量统计（月份：${targetMonth}）："
+    jq -r '
+        def dw:
+            explode | map(
+                if (. >= 4352 and . <= 4447) or (. >= 11904 and . <= 42191) or
+                   (. >= 44032 and . <= 55203) or (. >= 63744 and . <= 64255) or
+                   (. >= 65040 and . <= 65135) or (. >= 65281 and . <= 65376) or
+                   (. >= 65504 and . <= 65510) then 2 else 1 end
+            ) | add // 0;
+        def rpad($w): . + (" " * ([($w - dw), 0] | max));
+        def lpad($w): (" " * ([($w - dw), 0] | max)) + .;
+        map(. + {label:(.display + (if .suspended then " [已停用]" else "" end))}) as $rows |
+        ($rows | map(.label | dw) | max // 0) as $wName |
+        ($rows | map(.uplinkHuman | dw) | max // 0) as $wUp |
+        ($rows | map(.downlinkHuman | dw) | max // 0) as $wDown |
+        ($rows | map(.focusTotalHuman | dw) | max // 0) as $wTotal |
+        $rows[] |
+        "用户：\(.label | rpad($wName)) | 上行：\(.uplinkHuman | lpad($wUp)) | 下行：\(.downlinkHuman | lpad($wDown)) | 合计：\(.focusTotalHuman | lpad($wTotal))"' <<<"${report}"
+}
+
+viewXrayTrafficByDay() {
+    local targetDate=${1:-} report
+    if [[ -n "${targetDate}" ]]; then
+        report=$(queryXrayUserTrafficStats day "${targetDate}") || return $?
+        echoContent skyBlue "\n按日用户流量统计（日期：${targetDate}）："
+        jq -r '
+            def dw:
+                explode | map(
+                    if (. >= 4352 and . <= 4447) or (. >= 11904 and . <= 42191) or
+                       (. >= 44032 and . <= 55203) or (. >= 63744 and . <= 64255) or
+                       (. >= 65040 and . <= 65135) or (. >= 65281 and . <= 65376) or
+                       (. >= 65504 and . <= 65510) then 2 else 1 end
+                ) | add // 0;
+            def rpad($w): . + (" " * ([($w - dw), 0] | max));
+            def lpad($w): (" " * ([($w - dw), 0] | max)) + .;
+            map(. + {label:(.display + (if .suspended then " [已停用]" else "" end))}) as $rows |
+            ($rows | map(.label | dw) | max // 0) as $wName |
+            ($rows | map(.uplinkHuman | dw) | max // 0) as $wUp |
+            ($rows | map(.downlinkHuman | dw) | max // 0) as $wDown |
+            ($rows | map(.focusTotalHuman | dw) | max // 0) as $wTotal |
+            $rows[] |
+            "用户：\(.label | rpad($wName)) | 上行：\(.uplinkHuman | lpad($wUp)) | 下行：\(.downlinkHuman | lpad($wDown)) | 合计：\(.focusTotalHuman | lpad($wTotal))"' <<<"${report}"
+    else
+        report=$(queryXrayUserTrafficStats summary) || return $?
+        echoContent skyBlue "\n最近 7 天每日用户流量明细："
+        jq -r '
+            def dw:
+                explode | map(
+                    if (. >= 4352 and . <= 4447) or (. >= 11904 and . <= 42191) or
+                       (. >= 44032 and . <= 55203) or (. >= 63744 and . <= 64255) or
+                       (. >= 65040 and . <= 65135) or (. >= 65281 and . <= 65376) or
+                       (. >= 65504 and . <= 65510) then 2 else 1 end
+                ) | add // 0;
+            def lpad($w): (" " * ([($w - dw), 0] | max)) + .;
+            ([.[].recentDays[]? | .upHuman | dw] | max // 0) as $wUp |
+            ([.[].recentDays[]? | .downHuman | dw] | max // 0) as $wDown |
+            ([.[].recentDays[]? | .totalHuman | dw] | max // 0) as $wTotal |
+            .[] |
+            (if .suspended then " [已停用]" else "" end) as $badge |
+            "用户：\(.display)\($badge)\n" +
+            (if (.recentDays | length) == 0 then "  暂无每日记录"
+             else (.recentDays | map("  \(.date) | 上行：\(.upHuman | lpad($wUp)) | 下行：\(.downHuman | lpad($wDown)) | 合计：\(.totalHuman | lpad($wTotal))") | join("\n")) end) + "\n"' <<<"${report}"
+    fi
+}
+
+manageUserTrafficStats() {
+    readInstallType
+    if [[ "${coreInstallType}" != "1" ]]; then
+        echoContent red " ---> 按用户流量统计目前仅支持 Xray 核心"
+        return 1
+    fi
+    local server statusText action choicePort queryMonth queryDate availableMonths
+    server=$(getXrayStatsApiAddress)
+    if [[ -n "${server}" ]]; then
+        installTrafficStatsCron || true
+        statusText="已开启（${server}，重启自动持久化）"
+    else
+        statusText="未开启"
+    fi
+    echoContent red "\n=============================================================="
+    echoContent skyBlue "用户流量统计（状态：${statusText}）"
+    echoContent yellow "1.查看全部用户流量总览（今日 / 本月 / 累计）"
+    echoContent yellow "2.按月查看各用户用量"
+    echoContent yellow "3.按日查看各用户用量（最近7天 / 指定日期）"
+    echoContent yellow "4.开启流量统计（本地回环 API + 自动持久化）"
+    echoContent yellow "5.关闭流量统计"
+    echoContent yellow "6.清零全部用户流量记录"
+    echoContent red "=============================================================="
+    read -r -p "请输入:" action || return 0
+    case "${action}" in
+    1)
+        if [[ -z "${server}" ]]; then
+            local enableNow
+            read -r -p "尚未开启流量统计，是否立即开启？[y/n]:" enableNow || return 0
+            if [[ "${enableNow}" == "y" ]]; then
+                enableXrayTrafficStats || return 1
+            fi
+        fi
+        viewXrayUserTrafficStats
+        ;;
+    2)
+        availableMonths=$(readUserTrafficStore | jq -r '[.users[]?.monthly // {} | keys[]] | unique | sort | reverse | join("、")')
+        if [[ -n "${availableMonths}" ]]; then
+            echoContent yellow "已记录月份：${availableMonths}"
+        fi
+        read -r -p "请输入月份（YYYY-MM，[回车]默认本月）:" queryMonth || return 0
+        if [[ -n "${queryMonth}" && ! "${queryMonth}" =~ ^[0-9]{4}-[0-9]{2}$ ]]; then
+            echoContent red " ---> 月份格式应为 YYYY-MM（例如 2026-12）"
+            return 1
+        fi
+        viewXrayTrafficByMonth "${queryMonth}"
+        ;;
+    3)
+        read -r -p "请输入日期（YYYY-MM-DD，[回车]查看最近7天明细）:" queryDate || return 0
+        if [[ -n "${queryDate}" && ! "${queryDate}" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]]; then
+            echoContent red " ---> 日期格式应为 YYYY-MM-DD（例如 2026-12-23）"
+            return 1
+        fi
+        viewXrayTrafficByDay "${queryDate}"
+        ;;
+    4)
+        read -r -p "请输入本地统计 API 端口（默认 10085）:" choicePort || return 0
+        enableXrayTrafficStats "${choicePort:-10085}"
+        ;;
+    5)
+        disableXrayTrafficStats
+        ;;
+    6)
+        local confirmReset
+        read -r -p "确认清零全部用户的历史与实时流量记录？[y/n]:" confirmReset || return 0
+        if [[ "${confirmReset}" == "y" ]]; then
+            resetAllUserTrafficStats && echoContent green " ---> 已清零全部用户流量记录"
+        else
+            echoContent yellow " ---> 已取消清零"
+        fi
+        ;;
+    *)
+        echoContent red " ---> 选择错误"
+        ;;
+    esac
+}
+
+# 添加用户
+addUser() {
+    addProtocolUsers
+}
+
 # 移除用户
 removeUser() {
     readInstallType
-    readInstallProtocolType
-    local referenceConfig delUserIndex users uuid
-    if [[ "$coreInstallType" == 1 ]]; then
-        referenceConfig=$(getXrayAccountReferenceConfig) || return 1
-        users=$(jq -ce '.inbounds[0].settings.clients // .inbounds[1].settings.clients // .inbounds[0].settings.users' "$referenceConfig") || return 1
-    elif [[ "$coreInstallType" == 2 ]]; then
-        local inbound=${frontingType:-$frontingTypeReality}
-        [[ -n "$inbound" && -n "$singBoxConfigPath" ]] || return 1
-        users=$(jq -ce '.inbounds[0].users' "${singBoxConfigPath}${inbound}.json") || return 1
-    else
-        return 1
+    local users isSuspended
+    users=$(collectAllManagedUsers) || return 1
+    selectAccountUser "${users}" || return 0
+    isSuspended=$(jq -r --arg id "${accountSelectionUUID}" '.[] | select(.id == $id) | .suspended' <<<"${users}")
+    if [[ "${isSuspended}" != "true" ]]; then
+        if ! setUserProtocols "${accountSelectionUUID}" "${accountSelectionKey}" '[]'; then
+            echoContent red " ---> 删除用户失败，请检查上方错误信息"
+            return 1
+        fi
     fi
-    jq -r 'to_entries[] | "\(.key+1):\(.value.email // .value.name // .value.username)"' <<<"$users"
-    read -r -p "请选择要删除的用户编号[仅支持单个删除]:" delUserIndex
-    if ! uuid=$(jq -er --arg i "$delUserIndex" '
-        ($i | select(test("^[0-9]+$")) | tonumber) as $n |
-        select($n>=1 and $n<=length) | .[$n-1] | .id // .uuid // .auth // .password // empty' <<<"$users"); then
-        echoContent red " ---> 选择错误"
-        return 1
-    fi
-    if ! deleteManagedAccount "$uuid"; then
-        echoContent red " ---> 删除用户失败，请检查上方错误信息"
-        return 1
-    fi
+    deleteUserSuspendedEntry "${accountSelectionUUID}" >/dev/null 2>&1 || true
+    setUserPrefix "${accountSelectionKey}" "" >/dev/null 2>&1 || true
     echoContent green " ---> 删除用户完成"
-    readNginxSubscribe
-    if [[ -n "$subscribePort" ]]; then
-        subscribe false || return 1
+    if [[ "${isSuspended}" != "true" ]]; then
+        refreshUserSubscriptions || return 1
     fi
     manageAccount 1
 }
 # 更新脚本
 updateV2RayAgent() {
     echoContent skyBlue "\n进度  $1/${totalProgress} : 更新v2ray-agent脚本"
+    local installDir=${v2rayAgentInstallDir:-/etc/v2ray-agent}
+    local targetScript="${installDir%/}/install.sh"
     local scriptTemp
-    scriptTemp=$(mktemp /etc/v2ray-agent/.install.XXXXXX) || return 1
-    if ! wget -q -O "${scriptTemp}" "https://raw.githubusercontent.com/mack-a/v2ray-agent/master/install.sh" ||
+    mkdir -p "${installDir}" || return 1
+    scriptTemp=$(mktemp "${installDir%/}/.install.XXXXXX") || return 1
+    if ! wget -q -O "${scriptTemp}" "${customScriptURL}" ||
         [[ ! -s "${scriptTemp}" ]] || ! bash -n "${scriptTemp}"; then
         rm -f "${scriptTemp}"
         echoContent red " ---> 脚本下载或校验失败，保留当前版本"
         return 1
     fi
-    if ! chmod 700 "${scriptTemp}" || ! mv -f "${scriptTemp}" /etc/v2ray-agent/install.sh; then
+    if ! chmod 700 "${scriptTemp}" || ! mv -f "${scriptTemp}" "${targetScript}"; then
         rm -f "${scriptTemp}"
         return 1
     fi
+    ensureVasmaShortcut "${targetScript}" || return 1
     local version
-    version=$(grep '当前版本：v' "/etc/v2ray-agent/install.sh" | awk -F "[v]" '{print $2}' | tail -n +2 | head -n 1 | awk -F "[\"]" '{print $1}')
+    version=$(grep '当前版本：v' "${targetScript}" | awk -F "[v]" '{print $2}' | tail -n +2 | head -n 1 | awk -F "[\"]" '{print $1}')
 
     echoContent green "\n ---> 更新完毕"
     echoContent yellow " ---> 请手动执行[vasma]打开脚本"
     echoContent green " ---> 当前版本：${version}\n"
     echoContent yellow "如更新不成功，请手动执行下面命令\n"
-    echoContent skyBlue "wget -P /root -N --no-check-certificate https://raw.githubusercontent.com/mack-a/v2ray-agent/master/install.sh && chmod 700 /root/install.sh && /root/install.sh"
+    echoContent skyBlue "wget -P /root -N --no-check-certificate \"${customScriptURL}\" && chmod 700 /root/install.sh && /root/install.sh"
     echo
     exit 0
 }
@@ -7246,31 +8387,94 @@ EOF
     esac
 }
 
-# 脚本快捷方式
+# 创建或修复 vasma 快捷方式，确保指向当前安装的自定义脚本。
+ensureVasmaShortcut() {
+    local targetScript=${1:-/etc/v2ray-agent/install.sh}
+    local binDir=${vasmaBinDir:-/usr/bin}
+    local sbinDir=${vasmaSbinDir:-/usr/sbin}
+    local vasmaCreated=false
+    local primaryDir="" linkPath targetReal existingReal
+
+    [[ -f "${targetScript}" ]] || return 1
+    chmod 700 "${targetScript}" || return 1
+    targetReal=$(resolveScriptPath "${targetScript}" 2>/dev/null || printf '%s' "${targetScript}")
+
+    if [[ -d "${binDir}" ]]; then
+        primaryDir="${binDir}"
+    elif [[ -d "${sbinDir}" ]]; then
+        primaryDir="${sbinDir}"
+    else
+        return 1
+    fi
+
+    linkPath="${primaryDir%/}/vasma"
+    existingReal=$(resolveScriptPath "${linkPath}" 2>/dev/null || true)
+    if [[ ! -L "${linkPath}" || "${existingReal}" != "${targetReal}" ]]; then
+        ln -sfn "${targetScript}" "${linkPath}" || return 1
+        vasmaCreated=true
+    fi
+
+    if [[ "${primaryDir}" == "${binDir}" && -d "${sbinDir}" ]]; then
+        local secondaryLink="${sbinDir%/}/vasma"
+        if [[ -e "${secondaryLink}" || -L "${secondaryLink}" ]]; then
+            existingReal=$(resolveScriptPath "${secondaryLink}" 2>/dev/null || true)
+            if [[ ! -L "${secondaryLink}" || "${existingReal}" != "${targetReal}" ]]; then
+                ln -sfn "${targetScript}" "${secondaryLink}" || return 1
+                vasmaCreated=true
+            fi
+        fi
+    fi
+
+    if [[ "${vasmaCreated}" == "true" ]]; then
+        echoContent green "快捷方式创建成功，可执行[vasma]重新打开脚本"
+    fi
+}
+
+# 脚本快捷方式：将当前执行的自定义脚本安装到 /etc/v2ray-agent/install.sh 并绑定 vasma。
 aliasInstall() {
+    local installDir=${v2rayAgentInstallDir:-/etc/v2ray-agent}
+    local targetScript="${installDir%/}/install.sh"
+    local sourceScript=""
+    local targetReal sourceReal homeScriptReal scriptTemp
 
-    if [[ -f "$HOME/install.sh" ]] && [[ -d "/etc/v2ray-agent" ]] && grep <"$HOME/install.sh" -q "作者:mack-a"; then
-        mv "$HOME/install.sh" /etc/v2ray-agent/install.sh
-        local vasmaType=
-        if [[ -d "/usr/bin/" ]]; then
-            if [[ ! -f "/usr/bin/vasma" ]]; then
-                ln -s /etc/v2ray-agent/install.sh /usr/bin/vasma
-                chmod 700 /usr/bin/vasma
-                vasmaType=true
-            fi
+    mkdir -p "${installDir}" || return 1
+    targetReal=$(resolveScriptPath "${targetScript}" 2>/dev/null || printf '%s' "${targetScript}")
 
-            rm -rf "$HOME/install.sh"
-        elif [[ -d "/usr/sbin" ]]; then
-            if [[ ! -f "/usr/sbin/vasma" ]]; then
-                ln -s /etc/v2ray-agent/install.sh /usr/sbin/vasma
-                chmod 700 /usr/sbin/vasma
-                vasmaType=true
+    if [[ -n "${currentScriptPath:-}" && -f "${currentScriptPath}" ]]; then
+        sourceReal=$(resolveScriptPath "${currentScriptPath}" 2>/dev/null || printf '%s' "${currentScriptPath}")
+        if [[ "${sourceReal}" != "${targetReal}" ]] && grep -qE "作者[:：]mack-a|collectInstalledUserProtocols" "${sourceReal}"; then
+            sourceScript="${sourceReal}"
+        fi
+    fi
+
+    if [[ -z "${sourceScript}" && -f "$HOME/install.sh" ]]; then
+        homeScriptReal=$(resolveScriptPath "$HOME/install.sh" 2>/dev/null || printf '%s' "$HOME/install.sh")
+        if [[ "${homeScriptReal}" != "${targetReal}" ]] && grep -qE "作者[:：]mack-a|collectInstalledUserProtocols" "${homeScriptReal}"; then
+            sourceScript="${homeScriptReal}"
+        fi
+    fi
+
+    if [[ -n "${sourceScript}" ]]; then
+        if [[ ! -f "${targetScript}" ]] || ! cmp -s "${sourceScript}" "${targetScript}"; then
+            if ! bash -n "${sourceScript}"; then
+                echoContent red " ---> 脚本语法校验失败，保留现有 ${targetScript}"
+                return 1
             fi
-            rm -rf "$HOME/install.sh"
+            scriptTemp=$(mktemp "${installDir%/}/.install.XXXXXX") || return 1
+            if ! cp "${sourceScript}" "${scriptTemp}" || ! chmod 700 "${scriptTemp}" || ! mv -f "${scriptTemp}" "${targetScript}"; then
+                rm -f "${scriptTemp}"
+                return 1
+            fi
+            echoContent green " ---> 已安装自定义脚本到 ${targetScript}，后续可执行[vasma]启动"
         fi
-        if [[ "${vasmaType}" == "true" ]]; then
-            echoContent green "快捷方式创建成功，可执行[vasma]重新打开脚本"
+        homeScriptReal=$(resolveScriptPath "$HOME/install.sh" 2>/dev/null || true)
+        if [[ -n "${homeScriptReal}" && "${sourceScript}" == "${homeScriptReal}" && ! -d "$(dirname -- "${sourceScript}")/.git" ]]; then
+            rm -f "${sourceScript}"
         fi
+    fi
+
+    if [[ -f "${targetScript}" ]]; then
+        ensureVasmaShortcut "${targetScript}"
     fi
 }
 
@@ -8864,6 +10068,43 @@ xrayRoutingError() {
     return 1
 }
 
+# Migrate legacy v2ray-agent entrance routing embedded in 07/14 inbound fragments into unified routing.
+xrayRoutingMigrateLegacyInbounds() {
+    local dir=$1 file tmp
+    file="$dir/07_VLESS_vision_reality_inbounds.json"
+    if [[ -f "$file" ]] && jq -e '
+        type=="object" and (.routing != null) and
+        (.routing | type=="object" and (.rules | type=="array") and
+            ((keys - ["rules","domainStrategy","domainMatcher"]) | length) == 0 and
+            all(.rules[];
+                (.inboundTag | type=="array" and length==1 and (.[0] | IN("dokodemo-in","dokodemo-in-VLESSReality"))) and
+                (.outboundTag | IN("z_direct_outbound","blackhole_out"))))' "$file" >/dev/null 2>&1; then
+        tmp=$(mktemp "$file.migrate.XXXXXX") || return 1
+        if ! jq 'del(.routing) |
+            .inbounds |= map(if .protocol=="dokodemo-door" and .tag=="dokodemo-in" then .tag="dokodemo-in-VLESSReality" else . end)' \
+            "$file" >"$tmp" || ! mv -f "$tmp" "$file"; then
+            rm -f "$tmp"
+            return 1
+        fi
+    fi
+    file="$dir/14_VLESS_XHTTP_TLS_inbounds.json"
+    if [[ -f "$file" ]] && jq -e '
+        type=="object" and (.routing != null) and
+        (.routing | type=="object" and (.rules | type=="array") and
+            ((keys - ["rules","domainStrategy","domainMatcher"]) | length) == 0 and
+            all(.rules[];
+                (.inboundTag | type=="array" and length==1 and (.[0] | IN("dokodemo-in","dokodemo-in-VLESSXHTTPTLS"))) and
+                .outboundTag == "z_direct_outbound"))' "$file" >/dev/null 2>&1; then
+        tmp=$(mktemp "$file.migrate.XXXXXX") || return 1
+        if ! jq 'del(.routing) |
+            .inbounds |= map(if .protocol=="dokodemo-door" and .tag=="dokodemo-in" then .tag="dokodemo-in-VLESSXHTTPTLS" else . end)' \
+            "$file" >"$tmp" || ! mv -f "$tmp" "$file"; then
+            rm -f "$tmp"
+            return 1
+        fi
+    fi
+}
+
 # Operates on a disposable directory only. policy and managed are outside confdir.
 xrayRoutingCompile() (
     local dir=$1 policy=$2 managed=$3 file tag guard='[]' names
@@ -8871,6 +10112,7 @@ xrayRoutingCompile() (
     local scratch
     scratch=$(mktemp -d "${dir%/*}/.routing-build.XXXXXX") || return 1
     trap 'rm -rf "$scratch"' EXIT
+    xrayRoutingMigrateLegacyInbounds "$dir" || return 1
     for file in "$dir/"*.json; do
         [[ -f "$file" ]] || continue
         jq -e 'type=="object"' "$file" >/dev/null || return 1
@@ -11588,6 +12830,14 @@ cronFunction() {
         fi
         echoContent green " ---> geo更新日期:$(date "+%F %H:%M:%S")" >>/etc/v2ray-agent/crontab_updateGeoSite.log
         exit 0
+    elif [[ "${cronName}" == "SyncTraffic" ]]; then
+        [[ "${coreInstallType}" == "1" ]] || exit 0
+        syncXrayUserTrafficStats >/dev/null 2>&1 || true
+        exit 0
+    elif [[ "${cronName}" == "InstallScript" ]]; then
+        mkdirTools
+        aliasInstall || exit 1
+        exit 0
     fi
 }
 # 账号管理
@@ -11604,13 +12854,18 @@ manageAccount() {
 
     echoContent red "\n=============================================================="
     echoContent yellow "# 添加单个用户时可自定义email和uuid"
-    echoContent yellow "# 如安装了Hysteria或者Tuic，账号会同时添加到相应的类型下面\n"
+    echoContent yellow "# 从已安装协议列表选择单个协议或组合，无需重新安装\n"
     echoContent yellow "1.查看账号"
     echoContent yellow "2.查看订阅"
     echoContent yellow "3.管理其他订阅"
     echoContent yellow "4.添加用户"
     echoContent yellow "5.删除用户"
     echoContent yellow "6.生成/更新订阅（全部用户）"
+    echoContent yellow "7.修改用户协议（从已安装列表选择）"
+    echoContent yellow "8.查看全部用户协议"
+    echoContent yellow "9.设置用户备注名称"
+    echoContent yellow "10.停用/恢复用户"
+    echoContent yellow "11.查看/管理用户流量统计"
     echoContent red "=============================================================="
     read -r -p "请输入:" manageAccountStatus
     if [[ "${manageAccountStatus}" == "1" ]]; then
@@ -11625,9 +12880,38 @@ manageAccount() {
         removeUser
     elif [[ "${manageAccountStatus}" == "6" ]]; then
         subscribe
+    elif [[ "${manageAccountStatus}" == "7" ]]; then
+        manageUserProtocols
+    elif [[ "${manageAccountStatus}" == "8" ]]; then
+        viewUserProtocols
+    elif [[ "${manageAccountStatus}" == "9" ]]; then
+        manageUserPrefix
+    elif [[ "${manageAccountStatus}" == "10" ]]; then
+        manageUserSuspension
+    elif [[ "${manageAccountStatus}" == "11" ]]; then
+        manageUserTrafficStats
     else
         echoContent red " ---> 选择错误"
     fi
+}
+
+# 只读取实际入站授权与停用快照，汇总每个用户可用的协议。
+viewUserProtocols() {
+    readInstallType
+    local users prefixMap
+    users=$(collectAllManagedUsers) || return 1
+    prefixMap=$(readUserPrefixMap)
+    echoContent skyBlue "\n全部用户已授权协议（编号对应当前已安装列表）："
+    jq -r --argjson prefixes "${prefixMap}" '
+        .[] |
+        .key as $key |
+        ($prefixes[$key] // "") as $alias |
+        (if $alias != "" then $alias else $key end) as $display |
+        if .suspended == true then
+            "用户：\($display) [已停用]\n原授权：\(.protocols | map("\(.label) [\(.core)]") | join("、"))\n"
+        else
+            "用户：\($display)\n已授权：\(.protocols | map("\(.choice).\(.label) [\(.core)]") | join("、"))\n"
+        end' <<<"${users}"
 }
 
 viewAccountsByUser() {
@@ -11656,9 +12940,11 @@ showUserSubscriptions() {
         file="${publishDir}/${format}/${emailMd5}"
         [[ -s "${file}" ]] && availableFormats+=("${format}")
     done
+    local displayUser
+    displayUser=$(formatUserDisplayName "${subscriptionUser}")
     echoContent skyBlue "=============================================================="
     echoContent brightPurple "\n用户订阅"
-    printf '\n用户 \033[93m%s\033[0m  /  可用订阅 \033[93m%s\033[0m 种' "${subscriptionUser}" "${#availableFormats[@]}"
+    printf '\n用户 \033[93m%s\033[0m  /  可用订阅 \033[93m%s\033[0m 种' "${displayUser}" "${#availableFormats[@]}"
     if [[ ${#availableFormats[@]} -eq 0 ]]; then
         echoContent yellow "  该用户尚无已生成的订阅文件，请先使用 6.生成/更新订阅。"
         return 1
@@ -13038,9 +14324,24 @@ singBoxVersionManageMenu() {
         esac
     fi
     if [[ "${selectSingBoxType}" == "1" ]]; then
-        installSingBox 1 || return 1
-        handleSingBox stop
-        handleSingBox start
+        local sbLatest
+        if [[ "${prereleaseStatus}" == "true" ]]; then
+            sbLatest=$(curl -s "https://api.github.com/repos/SagerNet/sing-box/releases?per_page=20" | jq -r ".[]|select (.prerelease==${prereleaseStatus})|.tag_name" | head -1)
+        else
+            sbLatest=$(curl -s https://api.github.com/repos/SagerNet/sing-box/releases/latest | jq -r .tag_name)
+        fi
+        if [[ -n "${sbLatest}" && "${sbLatest}" != "null" ]]; then
+            echoContent green " ---> 最新版本:${sbLatest}"
+            local reInstallSB
+            read -r -p "是否安全升级 sing-box 到 ${sbLatest}？[y/n]:" reInstallSB
+            if [[ "${reInstallSB}" == "y" ]]; then
+                upgradeCoreSafely sing-box "${sbLatest}" || return 1
+            fi
+        else
+            installSingBox 1 || return 1
+            handleSingBox stop
+            handleSingBox start
+        fi
     elif [[ "${selectSingBoxType}" == "2" ]]; then
         handleSingBox stop
     elif [[ "${selectSingBoxType}" == "3" ]]; then
@@ -13058,6 +14359,408 @@ singBoxVersionManageMenu() {
     fi
 }
 
+# 一键状态体检（Doctor）：只读检查核心、配置、端口监听、TLS证书、定时任务与错误日志。
+systemDoctor() {
+    readInstallType
+    local root=${v2rayAgentRoot:-/etc/v2ray-agent}
+    if [[ "${failed}" == false && -f "${stageDir}/nginx/subscribe.conf" ]]; then
+        local targetNginxDir="${nginxConfigPath:-/etc/nginx/conf.d/}"
+        mkdir -p "${targetNginxDir}" && cp -a "${stageDir}/nginx/subscribe.conf" "${targetNginxDir%/}/subscribe.conf" || failed=true
+    fi
+
+    local xrBin="${ctlPath:-${root}/xray/xray}"
+    local xrConf="${xrayConfigPath:-${root}/xray/conf/}"
+    local sbBin="${root}/sing-box/sing-box"
+    local sbConf="${singBoxConfigPath:-${root}/sing-box/conf/config/}"
+    local tlsDir="${doctorTlsDir:-${root}/tls}"
+    local xrErrLog="${doctorErrorLog:-${root}/xray/error.log}"
+    local listenSnapshot="" cronSnapshot=""
+
+    echoContent skyBlue "\n==================== v2ray-agent 一键状态体检 (Doctor) ===================="
+
+    # 1. 核心进程与配置校验
+    echoContent yellow "\n[1/5] 核心进程与配置校验"
+    if [[ -x "${xrBin}" ]]; then
+        local xrVer xrRun="未运行"
+        xrVer=$("${xrBin}" --version 2>/dev/null | head -n 1 || true)
+        if pgrep -f "xray/xray" >/dev/null 2>&1; then
+            xrRun="运行中"
+            echoContent green "  Xray 进程：${xrRun} (${xrVer})"
+        else
+            echoContent red "  Xray 进程：${xrRun} (${xrVer})"
+        fi
+        if [[ -d "${xrConf}" ]] && compgen -G "${xrConf%/}/*.json" >/dev/null; then
+            if "${xrBin}" run -test -confdir "${xrConf}" >/dev/null 2>&1; then
+                echoContent green "  Xray 配置：run -test 校验通过"
+            else
+                echoContent red "  Xray 配置：run -test 校验失败（请检查配置或运行 ${xrBin} run -test -confdir ${xrConf}）"
+            fi
+        fi
+    else
+        echoContent gray "  Xray：未安装"
+    fi
+
+    if [[ -x "${sbBin}" ]]; then
+        local sbVer sbRun="未运行"
+        sbVer=$("${sbBin}" version 2>/dev/null | head -n 1 || true)
+        if pgrep -f "sing-box/sing-box" >/dev/null 2>&1; then
+            sbRun="运行中"
+            echoContent green "  sing-box 进程：${sbRun} (${sbVer})"
+        else
+            echoContent red "  sing-box 进程：${sbRun} (${sbVer})"
+        fi
+    fi
+
+    if command -v nginx >/dev/null 2>&1; then
+        if pgrep -x nginx >/dev/null 2>&1; then
+            echoContent green "  Nginx 进程：运行中"
+        else
+            echoContent yellow "  Nginx 进程：未运行"
+        fi
+    fi
+
+    # 2. 已安装协议端口监听状态
+    echoContent yellow "\n[2/5] 已安装协议与端口监听"
+    if [[ -n "${doctorListenSnapshot:-}" ]]; then
+        listenSnapshot="${doctorListenSnapshot}"
+    elif command -v ss >/dev/null 2>&1; then
+        listenSnapshot=$(ss -tuln 2>/dev/null || true)
+    elif command -v netstat >/dev/null 2>&1; then
+        listenSnapshot=$(netstat -tuln 2>/dev/null || true)
+    fi
+    local protocols proto pFile pIdx pLabel pCore pPort
+    protocols=$(collectInstalledUserProtocols 2>/dev/null || printf '[]')
+    if [[ "${protocols}" == '[]' ]]; then
+        echoContent yellow "  未检测到已安装的用户协议入站"
+    else
+        while IFS= read -r proto; do
+            pFile=$(jq -r '.file' <<<"${proto}")
+            pIdx=$(jq -r '.index' <<<"${proto}")
+            pLabel=$(jq -r '.label' <<<"${proto}")
+            pCore=$(jq -r '.core' <<<"${proto}")
+            pPort=$(jq -r --argjson idx "${pIdx}" '
+                if (.inbounds | length) > 1 and (.inbounds[] | select(.protocol == "dokodemo-door") | .port) != null then
+                    (.inbounds[] | select(.protocol == "dokodemo-door") | .port)
+                else
+                    (.inbounds[$idx].port // .inbounds[$idx].listen_port // empty)
+                end' "${pFile}" 2>/dev/null | head -n 1)
+            if [[ -z "${pPort}" ]]; then
+                echoContent yellow "  ${pLabel} [${pCore}] -> 端口未知"
+            elif [[ -n "${listenSnapshot}" ]] && grep -qE "[:.]${pPort}([[:space:]]|$)" <<<"${listenSnapshot}"; then
+                echoContent green "  ${pLabel} [${pCore}] -> 端口 ${pPort} [正常监听]"
+            elif [[ -n "${listenSnapshot}" ]]; then
+                echoContent red "  ${pLabel} [${pCore}] -> 端口 ${pPort} [未监听!]"
+            else
+                echoContent yellow "  ${pLabel} [${pCore}] -> 端口 ${pPort} [未安装 ss/netstat，跳过监听检查]"
+            fi
+        done < <(jq -c '.[]' <<<"${protocols}")
+    fi
+
+    # 3. TLS 证书剩余有效期
+    echoContent yellow "\n[3/5] TLS 证书有效期"
+    local crtFound=false crtFile endDate endEpoch nowEpoch daysLeft
+    nowEpoch=$(date +%s)
+    if [[ -d "${tlsDir}" ]]; then
+        for crtFile in "${tlsDir%/}/"*.crt; do
+            [[ -f "${crtFile}" ]] || continue
+            crtFound=true
+            if command -v openssl >/dev/null 2>&1; then
+                endDate=$(openssl x509 -in "${crtFile}" -noout -enddate 2>/dev/null | sed 's/^notAfter=//')
+                endEpoch=$(date -d "${endDate}" +%s 2>/dev/null || true)
+                if [[ -n "${endEpoch}" ]]; then
+                    daysLeft=$(( (endEpoch - nowEpoch) / 86400 ))
+                    if ((daysLeft > 15)); then
+                        echoContent green "  $(basename -- "${crtFile}")：剩余 ${daysLeft} 天（到期：${endDate}）"
+                    elif ((daysLeft > 0)); then
+                        echoContent yellow "  $(basename -- "${crtFile}")：剩余 ${daysLeft} 天，即将过期（到期：${endDate}）"
+                    else
+                        echoContent red "  $(basename -- "${crtFile}")：已过期 ${daysLeft} 天（到期：${endDate}）"
+                    fi
+                else
+                    echoContent yellow "  $(basename -- "${crtFile}")：到期时间 ${endDate:-无法解析}"
+                fi
+            else
+                echoContent yellow "  $(basename -- "${crtFile}")：系统未安装 openssl，跳过解析"
+            fi
+        done
+    fi
+    if [[ "${crtFound}" == false ]]; then
+        echoContent gray "  未检测到本地 TLS 证书（若仅用无域名 REALITY 属正常）"
+    fi
+
+    # 4. 定时任务、用户统计与流量持久化状态
+    echoContent yellow "\n[4/5] 定时任务与用户/流量状态"
+    if [[ -n "${doctorCronSnapshot+x}" ]]; then
+        cronSnapshot="${doctorCronSnapshot}"
+    elif command -v crontab >/dev/null 2>&1; then
+        cronSnapshot=$(crontab -l 2>/dev/null || true)
+    fi
+    if grep -q "RenewTLS" <<<"${cronSnapshot}"; then
+        echoContent green "  证书自动续期任务 (RenewTLS)：已配置"
+    else
+        echoContent yellow "  证书自动续期任务 (RenewTLS)：未配置"
+    fi
+    if grep -q "SyncTraffic" <<<"${cronSnapshot}"; then
+        echoContent green "  流量自动持久化任务 (SyncTraffic)：已配置（每 5 分钟）"
+    else
+        echoContent yellow "  流量自动持久化任务 (SyncTraffic)：未配置"
+    fi
+    local statsAddr allUsers activeCount suspendedCount
+    statsAddr=$(getXrayStatsApiAddress)
+    if [[ -n "${statsAddr}" ]]; then
+        echoContent green "  Xray 流量统计 API：已开启（${statsAddr}）"
+    else
+        echoContent gray "  Xray 流量统计 API：未开启"
+    fi
+    allUsers=$(collectAllManagedUsers 2>/dev/null || printf '[]')
+    activeCount=$(jq '[.[] | select(.suspended != true)] | length' <<<"${allUsers}")
+    suspendedCount=$(jq '[.[] | select(.suspended == true)] | length' <<<"${allUsers}")
+    echoContent green "  用户统计：活跃 ${activeCount} 人，已停用 ${suspendedCount} 人"
+
+    # 5. 最近错误日志摘要
+    echoContent yellow "\n[5/5] 最近 Xray 错误日志摘要"
+    if [[ -s "${xrErrLog}" ]]; then
+        local recentErrs
+        recentErrs=$(grep -E '\[Error\]|\[Warning\]' "${xrErrLog}" 2>/dev/null | tail -n 5 || true)
+        if [[ -z "${recentErrs}" ]]; then
+            recentErrs=$(tail -n 5 "${xrErrLog}" 2>/dev/null || true)
+        fi
+        printf '%s\n' "${recentErrs}" | sed 's/^/  /'
+    else
+        echoContent green "  未发现错误日志（${xrErrLog} 为空或不存在）"
+    fi
+    echoContent skyBlue "===========================================================================\n"
+}
+
+# 创建全量配置备份（排除二进制与临时/日志文件），用于换机或重装迁移。
+createV2RayAgentBackup() {
+    local root=${v2rayAgentRoot:-/etc/v2ray-agent}
+    local outPath=${1:-/root/v2ray-agent-backup-$(date +%Y%m%d-%H%M%S).tar.gz}
+    local outDir tmpDir item
+    local -a items=()
+    [[ -d "${root}" ]] || {
+        echoContent red " ---> 未找到配置目录：${root}"
+        return 1
+    }
+    for item in \
+        "xray/conf" \
+        "xray/routing-policy.json" \
+        "xray/hysteria2_network.json" \
+        "sing-box/conf" \
+        "tls" \
+        "cdn" \
+        "subscribe_local/subscribeSalt" \
+        "subscribe_remote" \
+        "socks5" \
+        "user_prefixes.json" \
+        "user_suspended.json" \
+        "user_traffic.json"; do
+        if [[ -e "${root}/${item}" ]]; then
+            items+=("${item}")
+        fi
+    done
+    if [[ ${#items[@]} -eq 0 ]]; then
+        echoContent red " ---> 未找到可备份的配置文件"
+        return 1
+    fi
+    if declare -F syncXrayUserTrafficStats >/dev/null 2>&1; then
+        syncXrayUserTrafficStats >/dev/null 2>&1 || true
+    fi
+    outDir=$(dirname -- "${outPath}")
+    mkdir -p "${outDir}" || return 1
+    tmpDir=$(mktemp -d "${TMPDIR:-/tmp}/v2ray-agent-backup.XXXXXX") || return 1
+    local payloadDir="${tmpDir}/payload"
+    mkdir -p "${payloadDir}" || { rm -rf "${tmpDir}"; return 1; }
+    for item in "${items[@]}"; do
+        mkdir -p "${payloadDir}/$(dirname -- "${item}")" || { rm -rf "${tmpDir}"; return 1; }
+        cp -a "${root}/${item}" "${payloadDir}/${item}" || { rm -rf "${tmpDir}"; return 1; }
+    done
+    local subConf="${nginxConfigPath:-/etc/nginx/conf.d/}subscribe.conf"
+    if [[ -f "${subConf}" ]]; then
+        mkdir -p "${payloadDir}/nginx" || { rm -rf "${tmpDir}"; return 1; }
+        cp -a "${subConf}" "${payloadDir}/nginx/subscribe.conf" || { rm -rf "${tmpDir}"; return 1; }
+        items+=("nginx/subscribe.conf")
+    fi
+    jq -n --arg createdAt "$(date -Iseconds 2>/dev/null || date)" \
+        --arg host "$(hostname 2>/dev/null || printf unknown)" \
+        --argjson items "$(printf '%s\n' "${items[@]}" | jq -R . | jq -s .)" \
+        '{version:1, createdAt:$createdAt, hostname:$host, items:$items}' >"${payloadDir}/backup_manifest.json" || {
+        rm -rf "${tmpDir}"
+        return 1
+    }
+    local tmpArchive="${tmpDir}/archive.tar.gz"
+    if ! tar -czf "${tmpArchive}" -C "${payloadDir}" . || ! install -m 600 "${tmpArchive}" "${outPath}"; then
+        rm -rf "${tmpDir}"
+        echoContent red " ---> 打包备份失败"
+        return 1
+    fi
+    rm -rf "${tmpDir}"
+    echoContent green " ---> 备份创建成功：${outPath}"
+    echoContent yellow " ---> 包含项目：${items[*]}"
+}
+
+# 安全恢复全量配置备份（路径穿越防护 + 事务预检 + 失败自动回滚）。
+restoreV2RayAgentBackup() {
+    local archive=$1 root=${v2rayAgentRoot:-/etc/v2ray-agent}
+    [[ -f "${archive}" ]] || {
+        echoContent red " ---> 备份文件不存在：${archive}"
+        return 1
+    }
+    local entries
+    entries=$(tar -tzf "${archive}" 2>/dev/null) || {
+        echoContent red " ---> 备份文件损坏或不是有效的 tar.gz"
+        return 1
+    }
+    # 拒绝绝对路径和 .. 路径穿越
+    if grep -qE '(^/|(^|/)\.\.(/|$))' <<<"${entries}"; then
+        echoContent red " ---> 备份包包含不安全路径，已拒绝恢复"
+        return 1
+    fi
+    if ! grep -qE '(^\./)?(backup_manifest\.json|xray/conf/|sing-box/conf/)' <<<"${entries}"; then
+        echoContent red " ---> 备份包缺少有效的 v2ray-agent 配置内容"
+        return 1
+    fi
+
+    local workDir stageDir preBackup="" failed=false
+    workDir=$(mktemp -d "${TMPDIR:-/tmp}/v2ray-agent-restore.XXXXXX") || return 1
+    stageDir="${workDir}/extract"
+    mkdir -p "${stageDir}" "${root}" || { rm -rf "${workDir}"; return 1; }
+    if ! tar -xzf "${archive}" -C "${stageDir}"; then
+        rm -rf "${workDir}"
+        echoContent red " ---> 解压备份失败"
+        return 1
+    fi
+
+    # 恢复前先自动快照当前配置，便于失败回滚
+    preBackup="${workDir}/pre-restore.tar.gz"
+    createV2RayAgentBackup "${preBackup}" >/dev/null 2>&1 || preBackup=""
+
+    local item
+    for item in \
+        "xray/conf" \
+        "xray/routing-policy.json" \
+        "xray/hysteria2_network.json" \
+        "sing-box/conf" \
+        "tls" \
+        "cdn" \
+        "subscribe_local/subscribeSalt" \
+        "subscribe_remote" \
+        "socks5" \
+        "user_prefixes.json" \
+        "user_suspended.json" \
+        "user_traffic.json"; do
+        if [[ -e "${stageDir}/${item}" ]]; then
+            mkdir -p "${root}/$(dirname -- "${item}")" || { failed=true; break; }
+            if [[ -d "${stageDir}/${item}" ]]; then
+                rm -rf "${root}/${item}" && cp -a "${stageDir}/${item}" "${root}/${item}" || { failed=true; break; }
+            else
+                cp -a "${stageDir}/${item}" "${root}/${item}" || { failed=true; break; }
+            fi
+        fi
+    done
+
+    if [[ "${failed}" == false && -f "${stageDir}/nginx/subscribe.conf" ]]; then
+        local targetNginxDir="${nginxConfigPath:-/etc/nginx/conf.d/}"
+        mkdir -p "${targetNginxDir}" && cp -a "${stageDir}/nginx/subscribe.conf" "${targetNginxDir%/}/subscribe.conf" || failed=true
+    fi
+
+    local xrBin="${ctlPath:-${root}/xray/xray}"
+    local xrConf="${xrayConfigPath:-${root}/xray/conf/}"
+    if [[ "${failed}" == false && -x "${xrBin}" && -d "${xrConf}" ]] && compgen -G "${xrConf%/}/*.json" >/dev/null; then
+        if ! "${xrBin}" run -test -confdir "${xrConf}"; then
+            failed=true
+        fi
+    fi
+
+    local sbBin="${root}/sing-box/sing-box"
+    local sbConf="${singBoxConfigPath:-${root}/sing-box/conf/config/}"
+    if [[ "${failed}" == false && -x "${sbBin}" && -d "${sbConf}" ]] && compgen -G "${sbConf%/}/*.json" >/dev/null; then
+        if ! "${sbBin}" merge "${workDir}/sb.json" -C "${sbConf}" -D "${sbConf%config/}" ||
+            ! "${sbBin}" check -c "${workDir}/sb.json" -D "${sbConf%config/}"; then
+            failed=true
+        fi
+    fi
+
+    if [[ "${failed}" == false ]] && ! reloadCore transaction; then
+        failed=true
+    fi
+
+    if [[ "${failed}" == true ]]; then
+        echoContent red " ---> 恢复校验或重启失败，正在回滚到恢复前状态..."
+        if [[ -n "${preBackup}" && -f "${preBackup}" ]]; then
+            local rbDir="${workDir}/rollback"
+            mkdir -p "${rbDir}"
+            if tar -xzf "${preBackup}" -C "${rbDir}"; then
+                for item in \
+                    "xray/conf" "xray/routing-policy.json" "xray/hysteria2_network.json" \
+                    "sing-box/conf" "tls" "cdn" "subscribe_local/subscribeSalt" \
+                    "subscribe_remote" "socks5" "user_prefixes.json" "user_suspended.json" "user_traffic.json"; do
+                    if [[ -e "${rbDir}/${item}" ]]; then
+                        rm -rf "${root}/${item}" && cp -a "${rbDir}/${item}" "${root}/${item}"
+                    fi
+                done
+                reloadCore transaction >/dev/null 2>&1 || true
+            fi
+        fi
+        rm -rf "${workDir}"
+        return 1
+    fi
+
+    rm -rf "${workDir}"
+    if [[ -f "${xrConf%/}/01_stats_api.json" ]]; then
+        installTrafficStatsCron || true
+    fi
+    refreshUserSubscriptions >/dev/null 2>&1 || true
+    echoContent green " ---> 配置已成功恢复并生效（含用户备注、停用快照、流量统计与订阅盐值）"
+}
+
+manageConfigBackup() {
+    readInstallType
+    local action backupPath
+    echoContent red "\n=============================================================="
+    echoContent skyBlue "配置备份与换机恢复迁移"
+    echoContent yellow "1.一键打包备份当前全部配置（核心配置/TLS/订阅盐值/备注/停用快照/流量记录）"
+    echoContent yellow "2.从备份文件一键恢复配置"
+    echoContent red "=============================================================="
+    read -r -p "请输入:" action || return 0
+    case "${action}" in
+    1)
+        local defaultOut="/root/v2ray-agent-backup-$(date +%Y%m%d-%H%M%S).tar.gz"
+        read -r -p "请输入备份保存路径（[回车]默认 ${defaultOut}）:" backupPath || return 0
+        createV2RayAgentBackup "${backupPath:-${defaultOut}}"
+        ;;
+    2)
+        local -a candidates=()
+        local idx=1
+        for backupPath in /root/v2ray-agent-backup-*.tar.gz; do
+            [[ -f "${backupPath}" ]] && candidates+=("${backupPath}")
+        done
+        if [[ ${#candidates[@]} -gt 0 ]]; then
+            echoContent yellow "检测到 /root 下已有备份文件："
+            for backupPath in "${candidates[@]}"; do
+                echoContent green "  ${idx}.${backupPath}"
+                idx=$((idx + 1))
+            done
+        fi
+        read -r -p "请输入备份文件路径（或输入上方编号）:" backupPath || return 0
+        if [[ "${backupPath}" =~ ^[0-9]+$ ]] && ((backupPath >= 1 && backupPath <= ${#candidates[@]})); then
+            backupPath="${candidates[$((backupPath - 1))]}"
+        fi
+        [[ -n "${backupPath}" ]] || { echoContent red " ---> 未指定备份文件"; return 1; }
+        local confirmRestore
+        read -r -p "确认从 ${backupPath} 恢复配置并重启核心？[y/n]:" confirmRestore || return 0
+        if [[ "${confirmRestore}" == "y" ]]; then
+            restoreV2RayAgentBackup "${backupPath}"
+        else
+            echoContent yellow " ---> 已取消恢复"
+        fi
+        ;;
+    *)
+        echoContent red " ---> 选择错误"
+        ;;
+    esac
+}
+
 # 主菜单
 menu() {
     cd "$HOME" || exit
@@ -13065,6 +14768,7 @@ menu() {
     echoContent green "作者：mack-a"
     echoContent green "当前版本：v3.6.2"
     echoContent green "Github：https://github.com/mack-a/v2ray-agent"
+    echoContent green "定制版：https://github.com/${customScriptRepo}"
     echoContent green "描述：八合一共存脚本\c"
     showInstallStatus
     checkWgetShowProgress
@@ -13097,6 +14801,7 @@ menu() {
     echoContent yellow "9.证书管理"
     echoContent yellow "10.CDN节点管理"
     echoContent yellow "11.分流工具"
+    echoContent yellow "12.一键状态体检（Doctor）"
     echoContent yellow "13.BT下载管理"
     echoContent yellow "15.域名黑名单"
     echoContent skyBlue "-------------------------版本管理-----------------------------"
@@ -13104,6 +14809,7 @@ menu() {
     echoContent yellow "17.更新脚本"
     echoContent yellow "18.安装BBR、DD脚本"
     echoContent skyBlue "-------------------------脚本管理-----------------------------"
+    echoContent yellow "19.配置备份/恢复迁移"
     echoContent yellow "20.卸载脚本"
     echoContent red "=============================================================="
     mkdirTools
@@ -13143,6 +14849,9 @@ menu() {
     11)
         routingToolsMenu 1
         ;;
+    12)
+        systemDoctor
+        ;;
     13)
         btTools 1
         ;;
@@ -13160,6 +14869,9 @@ menu() {
         ;;
     18)
         bbrInstall
+        ;;
+    19)
+        manageConfigBackup
         ;;
     20)
         unInstall 1

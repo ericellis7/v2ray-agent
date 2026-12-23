@@ -33,7 +33,13 @@
 ### 安装脚本版
 
 ```
-wget -P /root -N --no-check-certificate "https://raw.githubusercontent.com/mack-a/v2ray-agent/master/install.sh" && chmod 700 /root/install.sh && /root/install.sh
+wget -P /root -N --no-check-certificate "https://raw.githubusercontent.com/ericellis7/v2ray-agent/master/install.sh" && chmod 700 /root/install.sh && /root/install.sh
+```
+
+执行后会自动将本自定义脚本安装到 `/etc/v2ray-agent/install.sh`，并将 `vasma` 快捷方式及主菜单 `17.更新脚本` 均指向本自定义仓库。若仅需同步更新脚本与 `vasma` 而不进入交互菜单，可执行：
+
+```
+wget -P /root -N --no-check-certificate "https://raw.githubusercontent.com/ericellis7/v2ray-agent/master/install.sh" && chmod 700 /root/install.sh && /root/install.sh InstallScript
 ```
 
 ### 使用
